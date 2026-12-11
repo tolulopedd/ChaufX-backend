@@ -104,10 +104,11 @@ function guestBookingResponse(guestBooking: Awaited<ReturnType<typeof getGuestBo
       currency: booking.payment?.currency ?? "CAD",
       status: booking.status,
       paymentStatus: booking.payment?.status ?? PaymentStatus.PENDING,
-      // Stable opaque ID for browser Pixel and future server-side CAPI deduplication.
-      metaLeadEventId: booking.payment && (booking.payment.status === PaymentStatus.AUTHORIZED || booking.payment.status === PaymentStatus.CAPTURED)
-        ? `chx-lead-${booking.id}`
-        : null,
+      // Stable opaque ID for the Lead event, shared by the browser Pixel and
+      // any future server-side CAPI send so Meta dedupes on one ID. It is
+      // derived from the booking ID only (no PII) and is intentionally NOT
+      // gated on payment: Lead means the server accepted the booking request.
+      metaLeadEventId: `chx-lead-${booking.id}`,
       assignedDriverName: booking.assignedDriver?.user.fullName ?? null
     },
     claimed: Boolean(guestBooking.claimedAt),
@@ -213,6 +214,9 @@ guestBookingsRoutes.post(
     response.status(201).json({
       accessToken,
       accessUrl,
+      // Stable per-booking Lead event ID; the web form fires Lead once with
+      // this ID as soon as the booking is accepted (see metaLeadEventId).
+      metaLeadEventId: `chx-lead-${booking.id}`,
       reference: `CHX-${booking.id.replace(/-/g, "").slice(-8).toUpperCase()}`,
       booking: { id: booking.id, fareEstimate: booking.fareEstimate, currency: "CAD", status: booking.status }
     });
