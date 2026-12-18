@@ -7,6 +7,7 @@ import { dispatchOutstandingPaidBookings } from "./modules/bookings/booking.serv
 import { releaseExpiredAuthorizedBookings } from "./modules/payments/payments.routes.js";
 import { completeExpiredPaidTrips, sendTripExtensionReminders } from "./modules/trips/trip-lifecycle.service.js";
 import { retryPendingPushNotifications } from "./lib/notifications.js";
+import { cancelExpiredUnpaidAssistedBookings } from "./modules/admin/admin.routes.js";
 
 const app = createApp();
 const server = createServer(app);
@@ -31,6 +32,7 @@ async function retryOutstandingPaidBookings() {
   try {
     await dispatchOutstandingPaidBookings();
     await releaseExpiredAuthorizedBookings();
+    await cancelExpiredUnpaidAssistedBookings();
     await retryPendingPushNotifications();
   } catch (error) {
     // A retry failure must not take the API offline; the next interval will retry it.

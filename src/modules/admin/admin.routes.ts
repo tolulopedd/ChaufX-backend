@@ -35,7 +35,7 @@ import {
 } from "../../lib/email-verification.js";
 import { EmailVerificationPurpose } from "@prisma/client";
 import { calculateBookingSettlement } from "../settlements/settlement-calculation.js";
-import { firstRidePromotionConfigId } from "../promotions/first-ride-promotion.service.js";
+import { firstRidePromotionConfigId, releaseFirstRidePromotion } from "../promotions/first-ride-promotion.service.js";
 import {
   createBookingRecord,
   dispatchBookingToEligibleDrivers,
@@ -107,6 +107,114 @@ export function canConfirmAdminAssistedInteracPayment(input: {
     input.paymentStatus === PaymentStatus.PENDING &&
     input.bookingStatus === BookingStatus.AWAITING_PAYMENT &&
     Boolean(input.adminAssistedAt);
+}
+
+type CancelledPendingPaymentBooking = {
+  id: string;
+  customerUserId: string;
+  customerEmail: string;
+  customerName: string;
+};
+
+async function cancelUnpaidBooking(
+  bookingId: string,
+  reason: string
+): Promise<CancelledPendingPaymentBooking | null> {
+  return prisma.$transaction(async (tx) => {
+    // Payment confirmation and cancellation can be actioned at nearly the
+    // same time. Lock the booking so only one terminal transition wins.
+    await tx.$queryRaw`SELECT id FROM "Booking" WHERE id = ${bookingId} FOR UPDATE`;
+    const booking = await tx.booking.findUnique({
+      where: { id: bookingId },
+      include: { payment: true, customer: { include: { user: true } } }
+    });
+    if (
+      !booking ||
+      booking.status !== BookingStatus.AWAITING_PAYMENT ||
+      booking.assignedDriverId ||
+      (booking.payment && booking.payment.status !== PaymentStatus.PENDING)
+    ) {
+      return null;
+    }
+
+    const now = new Date();
+    if (booking.payment) {
+      await tx.payment.update({
+        where: { id: booking.payment.id },
+        data: { status: PaymentStatus.FAILED, notes: reason }
+      });
+    }
+    await tx.booking.update({
+      where: { id: booking.id },
+      data: { status: BookingStatus.CANCELLED, cancelledAt: now }
+    });
+    await tx.bookingDispatch.updateMany({
+      where: { bookingId: booking.id, status: "PENDING" },
+      data: { status: "EXPIRED", respondedAt: now }
+    });
+    await releaseFirstRidePromotion(tx, booking.id);
+
+    return {
+      id: booking.id,
+      customerUserId: booking.customer.userId,
+      customerEmail: booking.customer.user.email,
+      customerName: booking.customer.user.fullName
+    };
+  });
+}
+
+async function notifyPendingPaymentBookingCancellation(
+  booking: CancelledPendingPaymentBooking,
+  reason: "ADMIN_CANCELLED" | "PAYMENT_WINDOW_EXPIRED",
+  actorId?: string
+) {
+  const expired = reason === "PAYMENT_WINDOW_EXPIRED";
+  const message = expired
+    ? "Your booking was cancelled because payment was not received before its scheduled start time."
+    : "Your booking was cancelled before payment was confirmed.";
+  await createAuditLog({
+    actorId,
+    action: expired ? "ADMIN_ASSISTED_BOOKING_PAYMENT_EXPIRED" : "ADMIN_ASSISTED_BOOKING_CANCELLED",
+    entityType: "Booking",
+    entityId: booking.id,
+    details: { reason }
+  });
+  await notifyUser({
+    userId: booking.customerUserId,
+    type: NotificationType.BOOKING_SUBMITTED,
+    title: "Booking cancelled",
+    body: message,
+    channel: NotificationChannel.IN_APP,
+    dedupeKey: `assisted-booking-cancelled:${booking.id}`
+  });
+  await sendTransactionalEmail({
+    to: booking.customerEmail,
+    subject: "Your ChaufX booking was cancelled",
+    text: `Hello ${firstNameFromFullName(booking.customerName)},\n\n${message}\n\nChaufX Team`,
+    html: `<div style="font-family:Arial,sans-serif;color:#0f172a;line-height:1.6"><p>Hello ${escapeHtml(firstNameFromFullName(booking.customerName))},</p><p>${escapeHtml(message)}</p><p>ChaufX Team</p></div>`
+  }).catch((error) => console.error("Unable to send pending-payment booking cancellation email", error));
+}
+
+/** Cancels unpaid, unassigned bookings once their scheduled start time passes. */
+export async function cancelExpiredUnpaidAssistedBookings(limit = 25) {
+  const candidates = await prisma.booking.findMany({
+    where: {
+      status: BookingStatus.AWAITING_PAYMENT,
+      assignedDriverId: null,
+      scheduledStartAt: { lte: new Date() }
+    },
+    select: { id: true },
+    orderBy: { scheduledStartAt: "asc" },
+    take: limit
+  });
+  let cancelled = 0;
+  for (const candidate of candidates) {
+    const booking = await cancelUnpaidBooking(candidate.id, "Payment was not completed before the scheduled start time.");
+    if (!booking) continue;
+    cancelled += 1;
+    await notifyPendingPaymentBookingCancellation(booking, "PAYMENT_WINDOW_EXPIRED");
+  }
+  return cancelled;
 }
 
 function escapeHtml(value: string) {
@@ -920,7 +1028,16 @@ adminRoutes.get(
               orderBy: {
                 scheduledStartAt: "desc"
               },
-              take: 5
+              take: 5,
+              include: {
+                guestBooking: {
+                  select: {
+                    fullName: true,
+                    email: true,
+                    phone: true
+                  }
+                }
+              }
             }
           }
         },
@@ -942,7 +1059,20 @@ adminRoutes.get(
       }
     });
 
-    response.json(users);
+    // Guest bookings use an internal, non-login email to preserve the shared
+    // Customer/Booking data model. Return the guest's supplied contact details
+    // separately so Admin never has to work from that placeholder address.
+    response.json(users.map((user) => {
+      const guestContact = user.customerProfile?.bookings
+        .map((booking) => booking.guestBooking)
+        .find((booking): booking is NonNullable<typeof booking> => Boolean(booking));
+      return {
+        ...user,
+        guestContact: guestContact
+          ? { fullName: guestContact.fullName, email: guestContact.email, phone: guestContact.phone }
+          : null
+      };
+    }));
   })
 );
 
@@ -1722,9 +1852,25 @@ adminRoutes.post(
   })
 );
 
+adminRoutes.post(
+  "/admin/assisted-bookings/:bookingId/cancel",
+  asyncHandler(async (request, response) => {
+    const bookingId = paramValue(request.params.bookingId);
+    const booking = await cancelUnpaidBooking(bookingId, "Cancelled by an admin before payment was completed.");
+    if (!booking) {
+      throw new AppError("Only unpaid admin-assisted bookings can be cancelled.", 409, "ASSISTED_BOOKING_CANCELLATION_NOT_ALLOWED");
+    }
+    await notifyPendingPaymentBookingCancellation(booking, "ADMIN_CANCELLED", request.auth!.userId);
+    response.json({ cancelled: true, bookingId });
+  })
+);
+
 adminRoutes.get(
   "/admin/bookings",
   asyncHandler(async (_request, response) => {
+    // Run a small sweep on the operational listing too, so an expired unpaid
+    // booking disappears immediately when an admin returns to this screen.
+    await cancelExpiredUnpaidAssistedBookings();
     const bookings = await prisma.booking.findMany({
       include: {
         customer: {
