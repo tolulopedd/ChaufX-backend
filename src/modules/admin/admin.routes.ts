@@ -126,7 +126,7 @@ async function cancelUnpaidBooking(
     await tx.$queryRaw`SELECT id FROM "Booking" WHERE id = ${bookingId} FOR UPDATE`;
     const booking = await tx.booking.findUnique({
       where: { id: bookingId },
-      include: { payment: true, customer: { include: { user: true } } }
+      include: { payment: true, customer: { include: { user: true } }, guestBooking: true }
     });
     if (
       !booking ||
@@ -157,8 +157,8 @@ async function cancelUnpaidBooking(
     return {
       id: booking.id,
       customerUserId: booking.customer.userId,
-      customerEmail: booking.customer.user.email,
-      customerName: booking.customer.user.fullName
+      customerEmail: booking.guestBooking?.email ?? booking.customer.user.email,
+      customerName: booking.guestBooking?.fullName ?? booking.customer.user.fullName
     };
   });
 }
