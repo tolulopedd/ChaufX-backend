@@ -22,6 +22,11 @@ function money(value: number) {
   return Number(Math.max(0, value).toFixed(2));
 }
 
+function normalizeGuestEmail(email?: string | null) {
+  const normalized = String(email ?? "").trim().toLowerCase();
+  return normalized || null;
+}
+
 export function quoteFirstRidePromotion(
   config: {
     enabled: boolean;
@@ -69,13 +74,29 @@ export async function getFirstRidePromotionQuote(input: {
     prisma.firstRidePromotionConfig.findUnique({ where: { id: firstRidePromotionConfigId } }),
     prisma.customerProfile.findUnique({
       where: { userId: input.customerUserId },
-      select: { id: true, firstRidePromotionReservedId: true, firstRidePromotionRedeemedAt: true }
+      select: {
+        id: true,
+        firstRidePromotionReservedId: true,
+        firstRidePromotionRedeemedAt: true,
+        user: { select: { email: true } }
+      }
     })
   ]);
   if (!customer) return quoteFirstRidePromotion(config, { ...input, hasCompletedRide: true, hasReservedPromotion: false });
-  const completed = customer.firstRidePromotionRedeemedAt
-    ? true
-    : Boolean(await prisma.booking.findFirst({ where: { customerId: customer.id, status: BookingStatus.COMPLETED }, select: { id: true } }));
+  const [completedBooking, guestEmailRedemption] = await Promise.all([
+    customer.firstRidePromotionRedeemedAt
+      ? null
+      : prisma.booking.findFirst({ where: { customerId: customer.id, status: BookingStatus.COMPLETED }, select: { id: true } }),
+    prisma.firstRidePromotionRedemption.findFirst({
+      where: {
+        configId: firstRidePromotionConfigId,
+        guestEmail: normalizeGuestEmail(customer.user.email),
+        status: { in: [FirstRidePromotionRedemptionStatus.RESERVED, FirstRidePromotionRedemptionStatus.REDEEMED] }
+      },
+      select: { id: true }
+    })
+  ]);
+  const completed = Boolean(customer.firstRidePromotionRedeemedAt || completedBooking || guestEmailRedemption);
   return quoteFirstRidePromotion(config, {
     fare: input.fare,
     membershipTier: input.membershipTier,
@@ -85,21 +106,106 @@ export async function getFirstRidePromotionQuote(input: {
   });
 }
 
+/**
+ * Guest bookings use temporary customer accounts. The real guest email is the
+ * stable identity used to prevent a first-ride offer from being claimed again.
+ * Without an email, this is a provisional quote for the booking form; it is
+ * always checked again with the submitted email before a booking is created.
+ */
+export async function getGuestFirstRidePromotionQuote(input: {
+  email?: string | null;
+  fare: number;
+}) {
+  const guestEmail = normalizeGuestEmail(input.email);
+  const [config, existingRedemption, registeredCustomer] = await Promise.all([
+    prisma.firstRidePromotionConfig.findUnique({ where: { id: firstRidePromotionConfigId } }),
+    guestEmail
+      ? prisma.firstRidePromotionRedemption.findFirst({
+          where: {
+            configId: firstRidePromotionConfigId,
+            guestEmail,
+            status: { in: [FirstRidePromotionRedemptionStatus.RESERVED, FirstRidePromotionRedemptionStatus.REDEEMED] }
+          },
+          select: { id: true }
+        })
+      : null,
+    guestEmail
+      ? prisma.user.findUnique({
+          where: { email: guestEmail },
+          select: {
+            customerProfile: {
+              select: { id: true, firstRidePromotionReservedId: true, firstRidePromotionRedeemedAt: true }
+            }
+          }
+        })
+      : null
+  ]);
+  const registeredProfile = registeredCustomer?.customerProfile;
+  const registeredCompletedBooking = registeredProfile && !registeredProfile.firstRidePromotionRedeemedAt
+    ? await prisma.booking.findFirst({ where: { customerId: registeredProfile.id, status: BookingStatus.COMPLETED }, select: { id: true } })
+    : null;
+  return quoteFirstRidePromotion(config, {
+    fare: input.fare,
+    membershipTier: MembershipTier.BASIC,
+    membershipApplied: false,
+    hasCompletedRide: Boolean(existingRedemption || registeredProfile?.firstRidePromotionRedeemedAt || registeredCompletedBooking),
+    hasReservedPromotion: Boolean(registeredProfile?.firstRidePromotionReservedId)
+  });
+}
+
 export async function reserveFirstRidePromotion(
   tx: Prisma.TransactionClient,
-  input: { bookingId: string; customerId: string; membershipTier: MembershipTier; membershipApplied: boolean; fare: number }
+  input: { bookingId: string; customerId: string; membershipTier: MembershipTier; membershipApplied: boolean; fare: number; guestEmail?: string | null }
 ) {
-  const [config, customer, completedBooking] = await Promise.all([
+  const guestEmail = normalizeGuestEmail(input.guestEmail);
+  const [config, customer, completedBooking, existingGuestRedemption] = await Promise.all([
     tx.firstRidePromotionConfig.findUnique({ where: { id: firstRidePromotionConfigId } }),
-    tx.customerProfile.findUniqueOrThrow({ where: { id: input.customerId }, select: { firstRidePromotionReservedId: true, firstRidePromotionRedeemedAt: true } }),
-    tx.booking.findFirst({ where: { customerId: input.customerId, status: BookingStatus.COMPLETED }, select: { id: true } })
+    tx.customerProfile.findUniqueOrThrow({
+      where: { id: input.customerId },
+      select: {
+        firstRidePromotionReservedId: true,
+        firstRidePromotionRedeemedAt: true,
+        user: { select: { email: true } }
+      }
+    }),
+    tx.booking.findFirst({ where: { customerId: input.customerId, status: BookingStatus.COMPLETED }, select: { id: true } }),
+    guestEmail
+      ? tx.firstRidePromotionRedemption.findFirst({
+          where: {
+            configId: firstRidePromotionConfigId,
+            guestEmail,
+            status: { in: [FirstRidePromotionRedemptionStatus.RESERVED, FirstRidePromotionRedemptionStatus.REDEEMED] }
+          },
+          select: { id: true }
+        })
+      : null
   ]);
+  const registeredProfileForGuest = guestEmail
+    ? await tx.user.findUnique({
+        where: { email: guestEmail },
+        select: {
+          customerProfile: {
+            select: { id: true, firstRidePromotionReservedId: true, firstRidePromotionRedeemedAt: true }
+          }
+        }
+      })
+    : null;
+  const existingRegisteredGuestBooking = guestEmail && registeredProfileForGuest?.customerProfile && !registeredProfileForGuest.customerProfile.firstRidePromotionRedeemedAt
+    ? await tx.booking.findFirst({
+        where: { customerId: registeredProfileForGuest.customerProfile.id, status: BookingStatus.COMPLETED },
+        select: { id: true }
+      })
+    : null;
   const quote = quoteFirstRidePromotion(config, {
     fare: input.fare,
-    membershipTier: input.membershipTier,
-    membershipApplied: input.membershipApplied,
-    hasCompletedRide: Boolean(customer.firstRidePromotionRedeemedAt || completedBooking),
-    hasReservedPromotion: Boolean(customer.firstRidePromotionReservedId)
+    membershipTier: guestEmail ? MembershipTier.BASIC : input.membershipTier,
+    membershipApplied: guestEmail ? false : input.membershipApplied,
+    hasCompletedRide: guestEmail
+      ? Boolean(existingGuestRedemption || registeredProfileForGuest?.customerProfile?.firstRidePromotionRedeemedAt || existingRegisteredGuestBooking)
+      : Boolean(customer.firstRidePromotionRedeemedAt || completedBooking),
+    hasReservedPromotion: guestEmail
+      ? Boolean(registeredProfileForGuest?.customerProfile?.firstRidePromotionReservedId)
+      : Boolean(customer.firstRidePromotionReservedId)
   });
   if (!quote.eligible || !config) return quote;
 
@@ -110,8 +216,11 @@ export async function reserveFirstRidePromotion(
   if (!reservedConfig.count) return { ...quote, eligible: false, discountAmount: 0, discountedFare: quote.originalFare, reason: "Promotion usage limit reached." };
 
   const redemption = await tx.firstRidePromotionRedemption.create({
-    data: { configId: config.id, customerId: input.customerId, bookingId: input.bookingId, originalFare: quote.originalFare, discountAmount: quote.discountAmount }
+    data: { configId: config.id, customerId: input.customerId, bookingId: input.bookingId, guestEmail: guestEmail ?? undefined, originalFare: quote.originalFare, discountAmount: quote.discountAmount }
   });
+  if (guestEmail) {
+    return quote;
+  }
   const claimedCustomer = await tx.customerProfile.updateMany({
     where: { id: input.customerId, firstRidePromotionReservedId: null, firstRidePromotionRedeemedAt: null },
     data: { firstRidePromotionReservedId: redemption.id }
@@ -123,7 +232,10 @@ export async function reserveFirstRidePromotion(
 export async function releaseFirstRidePromotion(tx: Prisma.TransactionClient, bookingId: string) {
   const redemption = await tx.firstRidePromotionRedemption.findUnique({ where: { bookingId } });
   if (!redemption || redemption.status !== FirstRidePromotionRedemptionStatus.RESERVED) return false;
-  await tx.firstRidePromotionRedemption.update({ where: { id: redemption.id }, data: { status: FirstRidePromotionRedemptionStatus.RELEASED, releasedAt: new Date() } });
+  await tx.firstRidePromotionRedemption.update({
+    where: { id: redemption.id },
+    data: { status: FirstRidePromotionRedemptionStatus.RELEASED, releasedAt: new Date(), guestEmail: null }
+  });
   await tx.customerProfile.updateMany({ where: { id: redemption.customerId, firstRidePromotionReservedId: redemption.id }, data: { firstRidePromotionReservedId: null } });
   await tx.firstRidePromotionConfig.update({ where: { id: redemption.configId }, data: { usageCount: { decrement: 1 } } });
   return true;

@@ -52,6 +52,21 @@ const guestBookingSchema = z.object({
   }).optional()
 });
 
+const guestBookingEstimateSchema = guestBookingSchema.pick({
+  requestType: true,
+  pickupLocation: true,
+  pickupLat: true,
+  pickupLng: true,
+  destinationLocation: true,
+  destinationLat: true,
+  destinationLng: true,
+  scheduledStartAt: true,
+  expectedDurationMinutes: true,
+  zoneCode: true
+}).extend({
+  email: z.email().transform((value) => value.trim().toLowerCase()).optional()
+});
+
 function requireGuestBookingEnabled() {
   if (!env.ENABLE_GUEST_BOOKING) {
     throw new AppError("Online guest booking is not available yet.", 404, "GUEST_BOOKING_DISABLED");
@@ -101,6 +116,8 @@ function guestBookingResponse(guestBooking: Awaited<ReturnType<typeof getGuestBo
       vehicleDetails: booking.vehicleDetails,
       specialNotes: booking.specialNotes,
       fareEstimate: booking.fareEstimate,
+      promotionOriginalFare: booking.promotionOriginalFare,
+      promotionDiscountAmount: booking.promotionDiscountAmount,
       currency: booking.payment?.currency ?? "CAD",
       status: booking.status,
       paymentStatus: booking.payment?.status ?? PaymentStatus.PENDING,
@@ -121,17 +138,17 @@ guestBookingsRoutes.post(
   publicGuestBookingLimiter,
   asyncHandler(async (request, response) => {
     requireGuestBookingEnabled();
-    const input = guestBookingSchema.pick({
-      requestType: true, pickupLocation: true, pickupLat: true, pickupLng: true,
-      destinationLocation: true, destinationLat: true, destinationLng: true,
-      scheduledStartAt: true, expectedDurationMinutes: true, zoneCode: true
-    }).parse(request.body);
+    const input = guestBookingEstimateSchema.parse(request.body);
     if (!validateBookingStartTime(input.requestType, input.scheduledStartAt)) {
       throw new AppError(input.requestType === "NOW" ? "Book Now requests must start in the future." : "Schedule Later requests must start at least one hour from now.", 400, "INVALID_BOOKING_START_TIME");
     }
     // Guests are intentionally quoted the standard (non-member) rate. Membership
     // pricing remains available after an existing customer signs in.
-    const pricing = await resolveBookingPricing({ ...input, customerUserId: undefined });
+    const pricing = await resolveBookingPricing({
+      ...input,
+      customerUserId: undefined,
+      guestPromotionEmail: input.email ?? null
+    });
     if (!pricing.pricingAvailable) throw new AppError(pricing.pricingUnavailableMessage ?? "Pricing is unavailable for this pickup location.", 409, "PRICING_UNAVAILABLE");
     response.json({
       fareEstimate: pricing.fareEstimate,
@@ -140,8 +157,10 @@ guestBookingsRoutes.post(
       minHours: Math.max(2, pricing.minHours),
       billableHours: pricing.billableHours,
       membershipApplied: false,
+      promotionEligible: pricing.firstRidePromotion.eligible,
       promotionOriginalFare: pricing.firstRidePromotion.originalFare,
-      promotionDiscountAmount: pricing.firstRidePromotion.discountAmount
+      promotionDiscountAmount: pricing.firstRidePromotion.discountAmount,
+      promotionEligibilityPendingEmail: !input.email && pricing.firstRidePromotion.eligible
     });
   })
 );
@@ -186,7 +205,8 @@ guestBookingsRoutes.post(
       expectedDurationMinutes: input.expectedDurationMinutes,
       vehicleDetails: input.vehicleDetails,
       specialNotes: input.specialNotes,
-      zoneCode: input.zoneCode
+      zoneCode: input.zoneCode,
+      guestPromotionEmail: input.email
     });
     const guestBooking = await prisma.guestBooking.create({
       data: {
@@ -218,7 +238,14 @@ guestBookingsRoutes.post(
       // this ID as soon as the booking is accepted (see metaLeadEventId).
       metaLeadEventId: `chx-lead-${booking.id}`,
       reference: `CHX-${booking.id.replace(/-/g, "").slice(-8).toUpperCase()}`,
-      booking: { id: booking.id, fareEstimate: booking.fareEstimate, currency: "CAD", status: booking.status }
+      booking: {
+        id: booking.id,
+        fareEstimate: booking.fareEstimate,
+        promotionOriginalFare: booking.promotionOriginalFare,
+        promotionDiscountAmount: booking.promotionDiscountAmount,
+        currency: "CAD",
+        status: booking.status
+      }
     });
   })
 );

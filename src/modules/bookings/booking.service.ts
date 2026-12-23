@@ -6,7 +6,7 @@ import { notifyUser, notifyUsers } from "../../lib/notifications.js";
 import { isPaymentAuthorizedForDispatch } from "../payments/payment-status.js";
 import { getActiveMembershipHourlyRate } from "../memberships/membership.service.js";
 import { env } from "../../config/env.js";
-import { getFirstRidePromotionQuote, reserveFirstRidePromotion } from "../promotions/first-ride-promotion.service.js";
+import { getFirstRidePromotionQuote, getGuestFirstRidePromotionQuote, reserveFirstRidePromotion } from "../promotions/first-ride-promotion.service.js";
 
 const provincePricingPrefix = "PROVINCE::";
 const cityPricingPrefix = "CITY::";
@@ -220,6 +220,7 @@ export async function resolveBookingPricing(params: {
   zoneCode: string;
   expectedDurationMinutes: number;
   customerUserId?: string;
+  guestPromotionEmail?: string | null;
   pickupLocation?: string;
   destinationLocation?: string;
   pickupLat?: number;
@@ -350,7 +351,12 @@ export async function resolveBookingPricing(params: {
   const baseFareEstimate = Number((regionalFlatFee * billableHours).toFixed(2));
   const membershipFareEstimate = Number((flatFee * billableHours).toFixed(2));
   const membershipSavings = membershipFlatFee !== null ? Number(Math.max(0, baseFareEstimate - membershipFareEstimate).toFixed(2)) : 0;
-  const firstRidePromotion = params.customerUserId && membershipTier
+  const firstRidePromotion = params.guestPromotionEmail !== undefined
+    ? await getGuestFirstRidePromotionQuote({
+        email: params.guestPromotionEmail,
+        fare: membershipFareEstimate
+      })
+    : params.customerUserId && membershipTier
     ? await getFirstRidePromotionQuote({
         customerUserId: params.customerUserId,
         fare: membershipFareEstimate,
@@ -616,6 +622,7 @@ export async function createBookingRecord(input: {
   zoneCode: string;
   deviceLat?: number;
   deviceLng?: number;
+  guestPromotionEmail?: string | null;
 }) {
   const activationWindow = buildActivationWindow(input.scheduledStartAt, input.expectedDurationMinutes);
   const pricing = await resolveBookingPricing({
@@ -627,7 +634,8 @@ export async function createBookingRecord(input: {
     pickupLat: input.pickupLat,
     pickupLng: input.pickupLng,
     deviceLat: input.deviceLat,
-    deviceLng: input.deviceLng
+    deviceLng: input.deviceLng,
+    guestPromotionEmail: input.guestPromotionEmail
   });
   if (!pricing.pricingAvailable) {
     throw new AppError(pricing.pricingUnavailableMessage ?? "Pricing is unavailable for this pickup location.", 409, "PRICING_UNAVAILABLE");
@@ -666,7 +674,8 @@ export async function createBookingRecord(input: {
       customerId: input.customerId,
       membershipTier: pricing.membershipTier ?? MembershipTier.BASIC,
       membershipApplied: pricing.membershipApplied,
-      fare: pricing.firstRidePromotion.originalFare
+      fare: pricing.firstRidePromotion.originalFare,
+      guestEmail: input.guestPromotionEmail
     });
     if (!promotion.eligible) return created;
     return tx.booking.update({

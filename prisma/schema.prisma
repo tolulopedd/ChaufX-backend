@@ -430,6 +430,9 @@ model FirstRidePromotionRedemption {
   configId         String
   customerId       String
   bookingId        String                           @unique
+  /// Normalized email for guest bookings. A redeemed guest offer is limited
+  /// to one use per email, independently of the temporary guest account.
+  guestEmail       String?
   status           FirstRidePromotionRedemptionStatus @default(RESERVED)
   originalFare     Float
   discountAmount   Float
@@ -445,6 +448,7 @@ model FirstRidePromotionRedemption {
 
   @@index([customerId, status])
   @@index([configId, status])
+  @@unique([configId, guestEmail])
 }
 
 model Driver {
