@@ -506,6 +506,49 @@ function driverMatchesServiceArea(
   });
 }
 
+/**
+ * Email alerts are deliberately broader than real-time routing: they can reach
+ * approved drivers who are currently offline, but only when their declared
+ * service area covers the booking's pickup province/city.
+ */
+export async function findApprovedDriverEmailRecipients(input: {
+  zoneCode: string;
+  pickupLocation: string;
+  pickupLat: number;
+  pickupLng: number;
+}) {
+  const region = inferServiceRegion(
+    input.zoneCode,
+    input.pickupLocation,
+    undefined,
+    input.pickupLat,
+    input.pickupLng
+  );
+  if (region.isFallback) {
+    return { province: null, drivers: [] as Array<{ id: string; userId: string; email: string; fullName: string }> };
+  }
+
+  const drivers = await prisma.driver.findMany({
+    where: {
+      approvedAt: { not: null },
+      user: { status: "ACTIVE" }
+    },
+    select: {
+      id: true,
+      userId: true,
+      serviceAreas: true,
+      user: { select: { email: true, fullName: true } }
+    }
+  });
+
+  return {
+    province: region.province,
+    drivers: drivers
+      .filter((driver) => driverMatchesServiceArea(driver.serviceAreas, input.zoneCode, input.pickupLocation, input.pickupLat, input.pickupLng))
+      .map((driver) => ({ id: driver.id, userId: driver.userId, email: driver.user.email, fullName: driver.user.fullName }))
+  };
+}
+
 export async function findEligibleDrivers(
   requestType: "NOW" | "LATER",
   zoneCode: string,

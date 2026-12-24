@@ -132,7 +132,7 @@ tripsRoutes.get(
             destinationLng: currentStop.destinationLng,
             setAt: currentStop.setAt.toISOString()
           }
-        : {
+        : booking.destinationLocation === "Destination to be confirmed" ? null : {
             id: null,
             sequence: 0,
             originLabel: booking.pickupLocation,

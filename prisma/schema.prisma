@@ -595,6 +595,9 @@ model Booking {
   bookedHourlyRate        Float?
   promotionOriginalFare   Float?
   promotionDiscountAmount Float                 @default(0)
+  driverEmailAlertSentAt  DateTime?
+  driverEmailAlertRecipientCount Int?
+  driverEmailAlertProvince String?
   zoneCode                String
   activationWindowStartAt DateTime
   activationWindowEndAt   DateTime

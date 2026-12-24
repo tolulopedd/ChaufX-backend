@@ -12,6 +12,7 @@ import {
   expireTimedOutDispatches,
   driverHasOverlap,
   ensureCustomerCanCancel,
+  findApprovedDriverEmailRecipients,
   findEligibleDrivers,
   findMatchingAwaitingPaymentBooking,
   resolveBookingPricing
@@ -20,10 +21,16 @@ import { createAuditLog } from "../../lib/audit.js";
 import { notifyUser, notifyUsers } from "../../lib/notifications.js";
 import { isEligibleCustomerAge } from "../../lib/customer-age.js";
 import { cancelStripePaymentIntent, captureStripePaymentIntent, expireStripeCheckoutSession } from "../payments/payments.routes.js";
-import { isPaymentCaptured } from "../payments/payment-status.js";
+import { isPaymentAuthorizedForDispatch, isPaymentCaptured } from "../payments/payment-status.js";
 import { env } from "../../config/env.js";
 import { releaseFirstRidePromotion } from "../promotions/first-ride-promotion.service.js";
 import { sendTransactionalEmail } from "../../lib/email.js";
+
+function emptyToUndefined(value: unknown) {
+  return value == null || (typeof value === "string" && !value.trim()) ? undefined : value;
+}
+
+const optionalDestination = z.preprocess(emptyToUndefined, z.string().trim().min(3).optional());
 
 export const createBookingSchema = z.object({
   vehicleId: z.string().uuid().optional(),
@@ -34,14 +41,25 @@ export const createBookingSchema = z.object({
   pickupLng: z.coerce.number(),
   deviceLat: z.coerce.number().min(-90).max(90).optional(),
   deviceLng: z.coerce.number().min(-180).max(180).optional(),
-  destinationLocation: z.string().min(3),
-  destinationLat: z.coerce.number(),
-  destinationLng: z.coerce.number(),
+  destinationLocation: optionalDestination,
+  destinationLat: z.preprocess(emptyToUndefined, z.coerce.number().min(-90).max(90).optional()),
+  destinationLng: z.preprocess(emptyToUndefined, z.coerce.number().min(-180).max(180).optional()),
   scheduledStartAt: z.coerce.date(),
   expectedDurationMinutes: z.coerce.number().int().min(60),
   specialNotes: z.string().optional(),
   vehicleDetails: z.string().optional(),
   zoneCode: z.string().min(3)
+}).transform((input, ctx) => {
+  const { destinationLocation, destinationLat, destinationLng } = input;
+  if (!destinationLocation) {
+    // Match assisted bookings while the database requires both coordinates.
+    return { ...input, destinationLocation: "Destination to be confirmed", destinationLat: input.pickupLat, destinationLng: input.pickupLng };
+  }
+  if (destinationLat === undefined || destinationLng === undefined) {
+    ctx.addIssue({ code: "custom", path: ["destinationLocation"], message: "Select a destination address or leave it blank." });
+    return z.NEVER;
+  }
+  return { ...input, destinationLocation, destinationLat, destinationLng };
 });
 
 async function captureAuthorizedBookingPayment(
@@ -71,7 +89,7 @@ const estimateBookingSchema = z.object({
   expectedDurationMinutes: z.coerce.number().int().min(60),
   zoneCode: z.string().min(3),
   pickupLocation: z.string().min(3).optional(),
-  destinationLocation: z.string().min(3).optional(),
+  destinationLocation: optionalDestination,
   pickupLat: z.coerce.number().min(-90).max(90).optional(),
   pickupLng: z.coerce.number().min(-180).max(180).optional(),
   deviceLat: z.coerce.number().min(-90).max(90).optional(),
@@ -995,6 +1013,113 @@ bookingsRoutes.post(
     });
 
     response.json(booking);
+  })
+);
+
+bookingsRoutes.post(
+  "/bookings/:bookingId/driver-email-alert",
+  requireRole(["admin"]),
+  asyncHandler(async (request, response) => {
+    const booking = await prisma.booking.findUniqueOrThrow({
+      where: { id: paramValue(request.params.bookingId) },
+      include: { payment: true }
+    });
+    const available = booking.status === BookingStatus.PENDING && !booking.assignedDriverId && isPaymentAuthorizedForDispatch(booking.payment?.status);
+    if (!available) {
+      response.json({ available: false, province: booking.driverEmailAlertProvince, eligibleDriverCount: 0, sentAt: booking.driverEmailAlertSentAt, recipientCount: booking.driverEmailAlertRecipientCount });
+      return;
+    }
+    const recipients = await findApprovedDriverEmailRecipients({
+      zoneCode: booking.zoneCode,
+      pickupLocation: booking.pickupLocation,
+      pickupLat: booking.pickupLat,
+      pickupLng: booking.pickupLng
+    });
+    response.json({
+      available: !booking.driverEmailAlertSentAt && Boolean(recipients.province),
+      province: recipients.province,
+      eligibleDriverCount: recipients.drivers.length,
+      sentAt: booking.driverEmailAlertSentAt,
+      recipientCount: booking.driverEmailAlertRecipientCount
+    });
+  })
+);
+
+bookingsRoutes.post(
+  "/bookings/:bookingId/notify-drivers",
+  requireRole(["admin"]),
+  asyncHandler(async (request, response) => {
+    const bookingId = paramValue(request.params.bookingId);
+    // Reserve the one-time alert before email is sent, preventing two admins
+    // from sending duplicate broadcasts for the same booking.
+    const booking = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Booking" WHERE id = ${bookingId} FOR UPDATE`;
+      const current = await tx.booking.findUniqueOrThrow({ where: { id: bookingId }, include: { payment: true } });
+      if (current.status !== BookingStatus.PENDING || current.assignedDriverId) {
+        throw new AppError("Only an unassigned booking waiting for a driver can notify drivers.", 409, "BOOKING_NOT_AVAILABLE");
+      }
+      if (!isPaymentAuthorizedForDispatch(current.payment?.status)) {
+        throw new AppError("Payment must be authorized before drivers can be notified.", 409, "PAYMENT_NOT_AUTHORIZED");
+      }
+      if (current.driverEmailAlertSentAt) {
+        throw new AppError("Drivers have already been emailed for this booking.", 409, "DRIVER_EMAIL_ALERT_ALREADY_SENT");
+      }
+      return tx.booking.update({
+        where: { id: current.id },
+        data: { driverEmailAlertSentAt: new Date(), driverEmailAlertRecipientCount: 0 },
+        include: { payment: true }
+      });
+    });
+
+    const recipients = await findApprovedDriverEmailRecipients({
+      zoneCode: booking.zoneCode,
+      pickupLocation: booking.pickupLocation,
+      pickupLat: booking.pickupLat,
+      pickupLng: booking.pickupLng
+    });
+
+    if (!recipients.province) {
+      await prisma.booking.update({
+        where: { id: booking.id },
+        data: { driverEmailAlertSentAt: null, driverEmailAlertRecipientCount: null }
+      });
+      throw new AppError("The booking province could not be identified for the driver email alert.", 409, "BOOKING_PROVINCE_UNKNOWN");
+    }
+
+    const driverAppUrl = new URL("/driver/login", env.CLIENT_APP_URL).toString();
+    const deliveryResults = await Promise.allSettled(
+      recipients.drivers.map((driver) =>
+        sendTransactionalEmail({
+          to: driver.email,
+          subject: `New ChaufX booking available in ${recipients.province}`,
+          html: `<p>Hello ${driver.fullName},</p><p>A new ChaufX booking is available in ${recipients.province}.</p><p>Open the ChaufX Driver app to review the request and accept it if you are interested.</p><p><a href="${driverAppUrl}">Open ChaufX Driver</a></p>`,
+          text: `Hello ${driver.fullName}, a new ChaufX booking is available in ${recipients.province}. Open the ChaufX Driver app to review the request and accept it if you are interested: ${driverAppUrl}`
+        })
+      )
+    );
+    const sentCount = deliveryResults.filter((result) => result.status === "fulfilled").length;
+
+    if (recipients.drivers.length > 0 && sentCount === 0) {
+      await prisma.booking.update({
+        where: { id: booking.id },
+        data: { driverEmailAlertSentAt: null, driverEmailAlertRecipientCount: null }
+      });
+      throw new AppError("No driver emails could be sent. Check the email delivery configuration and try again.", 502, "DRIVER_EMAIL_ALERT_FAILED");
+    }
+
+    await prisma.booking.update({
+      where: { id: booking.id },
+      data: { driverEmailAlertRecipientCount: sentCount, driverEmailAlertProvince: recipients.province }
+    });
+    await createAuditLog({
+      actorId: request.auth!.userId,
+      action: "BOOKING_DRIVER_EMAIL_ALERT_SENT",
+      entityType: "Booking",
+      entityId: booking.id,
+      details: { province: recipients.province, recipients: sentCount, eligibleDrivers: recipients.drivers.length }
+    });
+
+    response.json({ province: recipients.province, recipientCount: sentCount, eligibleDriverCount: recipients.drivers.length });
   })
 );
 
