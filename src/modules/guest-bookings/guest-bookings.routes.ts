@@ -1,3 +1,4 @@
+import { paymentDeadlineForBooking } from "../payments/booking-payment-window.js";
 import { createHash, randomBytes } from "node:crypto";
 import rateLimit from "express-rate-limit";
 import { Router } from "express";
@@ -12,7 +13,7 @@ import { prisma } from "../../lib/prisma.js";
 import { requireAuth, requireRole } from "../../middleware/auth.js";
 import { validateBookingStartTime } from "../bookings/bookings.routes.js";
 import { createBookingRecord, resolveBookingPricing } from "../bookings/booking.service.js";
-import { createStripeCheckoutSession } from "../payments/payments.routes.js";
+import { startBookingCheckout } from "../payments/payments.routes.js";
 import { cancelStripePaymentIntent } from "../payments/payments.routes.js";
 import { releaseFirstRidePromotion } from "../promotions/first-ride-promotion.service.js";
 
@@ -108,6 +109,7 @@ function guestBookingResponse(guestBooking: Awaited<ReturnType<typeof getGuestBo
     booking: {
       id: booking.id,
       requestType: booking.requestType,
+      paymentDeadline: paymentDeadlineForBooking(booking),
       pickupLocation: booking.pickupLocation,
       destinationLocation: booking.destinationLocation,
       zoneCode: booking.zoneCode,
@@ -228,8 +230,8 @@ guestBookingsRoutes.post(
     void sendTransactionalEmail({
       to: input.email,
       subject: "Your ChaufX booking is ready for payment",
-      html: `<p>Hello ${input.fullName},</p><p>Your ChaufX booking has been created. Complete secure payment to start driver matching.</p><p><a href="${accessUrl}">View your booking</a></p>`,
-      text: `Hello ${input.fullName}, your ChaufX booking is ready for payment. View it securely: ${accessUrl}`
+      html: `<p>Hello ${input.fullName},</p><p>Your ChaufX booking has been created. Complete payment within 15 minutes or before scheduled pickup, whichever comes first.</p><p><a href="${accessUrl}">View your booking</a></p>`,
+      text: `Hello ${input.fullName}, your ChaufX booking is ready for payment. Pay within 15 minutes or before scheduled pickup, whichever comes first. View it securely: ${accessUrl}`
     }).catch((error) => console.error("Unable to send guest booking email", error));
     response.status(201).json({
       accessToken,
@@ -279,7 +281,7 @@ guestBookingsRoutes.post(
     // cannot expire before the booked date.
     const manualCapture = booking.requestType === "NOW";
     const returnUrl = guestBookingUrl(token);
-    const session = await createStripeCheckoutSession({
+    const { session, payment } = await startBookingCheckout(booking, {
       bookingId: booking.id,
       amount: booking.fareEstimate,
       currency: "CAD",
@@ -293,11 +295,6 @@ guestBookingsRoutes.post(
       cancelReturnUrl: guestBookingUrl(token, true),
       manualCapture,
       publicApiBaseUrl: env.API_PUBLIC_URL
-    });
-    const payment = await prisma.payment.upsert({
-      where: { bookingId: booking.id },
-      create: { bookingId: booking.id, amount: booking.fareEstimate, currency: "CAD", status: PaymentStatus.PENDING, providerReference: session.id, stripeCheckoutSessionId: session.id, notes: manualCapture ? "Guest card authorization pending." : "Guest scheduled booking payment pending." },
-      update: { amount: booking.fareEstimate, currency: "CAD", status: PaymentStatus.PENDING, providerReference: session.id, stripeCheckoutSessionId: session.id, stripePaymentIntentId: null, notes: manualCapture ? "Guest card authorization pending." : "Guest scheduled booking payment pending." }
     });
     response.status(201).json({ checkoutUrl: session.url, sessionId: session.id, payment });
   })

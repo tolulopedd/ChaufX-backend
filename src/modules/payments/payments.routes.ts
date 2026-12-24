@@ -1,3 +1,5 @@
+import type { Booking, Payment } from "@prisma/client";
+import { assertPaymentWindowOpen, paymentDeadlineForBooking } from "./booking-payment-window.js";
 import { BookingPaymentMethod, BookingStatus, PaymentStatus, TripExtensionStatus } from "@prisma/client";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { Router, type Request } from "express";
@@ -100,6 +102,7 @@ function ensureStripeConfigured() {
 export async function createStripeCheckoutSession(input: {
   bookingId: string;
   tripExtensionId?: string;
+  idempotencyKey?: string;
   amount: number;
   currency: string;
   customerEmail?: string | null;
@@ -157,6 +160,7 @@ export async function createStripeCheckoutSession(input: {
     method: "POST",
     headers: {
       Authorization: `Bearer ${env.STRIPE_SECRET_KEY}`,
+      ...(input.idempotencyKey ? { "Idempotency-Key": input.idempotencyKey } : {}),
       "Content-Type": "application/x-www-form-urlencoded"
     },
     body: form.toString()
@@ -267,6 +271,7 @@ async function retrieveStripeCheckoutSession(sessionId: string) {
   ensureStripeConfigured();
 
   const response = await fetch(`https://api.stripe.com/v1/checkout/sessions/${sessionId}?expand[]=payment_intent`, {
+    signal: AbortSignal.timeout(5000),
     headers: {
       Authorization: `Bearer ${env.STRIPE_SECRET_KEY}`
     }
@@ -292,6 +297,7 @@ async function stripePaymentIntentRequest(
   ensureStripeConfigured();
   const suffix = action ? `/${action}` : "";
   const response = await fetch(`https://api.stripe.com/v1/payment_intents/${paymentIntentId}${suffix}`, {
+    signal: AbortSignal.timeout(10000),
     method: action ? "POST" : "GET",
     headers: {
       Authorization: `Bearer ${env.STRIPE_SECRET_KEY}`,
@@ -336,6 +342,7 @@ export async function expireStripeCheckoutSession(sessionId: string) {
   }
 
   const response = await fetch(`https://api.stripe.com/v1/checkout/sessions/${sessionId}/expire`, {
+    signal: AbortSignal.timeout(5000),
     method: "POST",
     headers: {
       Authorization: `Bearer ${env.STRIPE_SECRET_KEY}`
@@ -356,6 +363,92 @@ export async function expireStripeCheckoutSession(sessionId: string) {
     502,
     "PAYMENT_PROVIDER_ERROR"
   );
+}
+
+function checkoutId(payment: Payment | null) {
+  return payment?.stripeCheckoutSessionId ??
+    (payment?.providerReference?.startsWith("cs_") ? payment.providerReference : null);
+}
+
+async function verifiedBookingSession(bookingId: string, id: string) {
+  const session = await retrieveStripeCheckoutSession(id);
+  if (session.id !== id || session.metadata?.tripExtensionId ||
+      (session.client_reference_id ?? session.metadata?.bookingId) !== bookingId ||
+      (session.metadata?.bookingId && session.metadata.bookingId !== bookingId)) {
+    throw new AppError("Unable to verify checkout ownership.", 409, "PAYMENT_BOOKING_MISMATCH");
+  }
+  return session;
+}
+
+// Never infer a failed payment from an HTTP error or from the local pending state.
+export async function confirmUnpaidCheckout(bookingId: string, payment: Payment | null) {
+  const id = checkoutId(payment);
+  if (!id) {
+    return !payment?.stripePaymentIntentId && (!payment?.providerReference ||
+      payment.method === "INTERAC" || payment.providerReference.startsWith("CHX-TRIP-"));
+  }
+  if (!id.startsWith("cs_")) return false;
+  let session = await verifiedBookingSession(bookingId, id);
+  let attemptedClose = false;
+  for (;;) {
+    const intent = typeof session.payment_intent === "string"
+      ? await stripePaymentIntentRequest(session.payment_intent)
+      : session.payment_intent;
+    if (payment?.stripePaymentIntentId && intent?.id !== payment.stripePaymentIntentId) return false;
+    if (intent?.status === "requires_capture" || intent?.status === "succeeded") {
+      await syncPaymentRecord(bookingId, id, { ...session, payment_intent: intent });
+      return false;
+    }
+    if (session.payment_status !== "unpaid" ||
+        (intent && !["canceled", "requires_payment_method", "requires_action"].includes(intent.status))) return false;
+    if (session.status === "expired") return !intent || intent.status !== "requires_action";
+    if (session.status !== "open" || attemptedClose) return false;
+    await expireStripeCheckoutSession(id);
+    attemptedClose = true;
+    session = await verifiedBookingSession(bookingId, id);
+  }
+}
+
+export async function startBookingCheckout(
+  booking: Booking & { payment: Payment | null },
+  input: Parameters<typeof createStripeCheckoutSession>[0]
+) {
+  assertPaymentWindowOpen(booking);
+  const previous = checkoutId(booking.payment);
+  if (previous) {
+    const session = await verifiedBookingSession(booking.id, previous);
+    if (session.status === "open" && session.payment_status === "unpaid" && session.url) {
+      assertPaymentWindowOpen(booking);
+      return { session, payment: booking.payment };
+    }
+    if (session.status !== "expired" || session.payment_status !== "unpaid" ||
+        (session.payment_intent && (typeof session.payment_intent === "string" || !["canceled", "requires_payment_method"].includes(session.payment_intent.status)))) {
+      await syncPaymentRecord(booking.id, previous);
+      throw new AppError("Check the existing payment before trying again.", 409, "PAYMENT_IN_PROGRESS");
+    }
+  }
+  const session = await createStripeCheckoutSession({
+    ...input, idempotencyKey: `booking-${booking.id}-${previous ?? "initial"}`
+  });
+  // Publish the URL only after linking it under the same lock used by expiry.
+  const payment = await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "Booking" WHERE id = ${booking.id} FOR UPDATE`;
+    const current = await tx.booking.findUniqueOrThrow({ where: { id: booking.id }, include: { payment: true } });
+    assertPaymentWindowOpen(current);
+    if (current.payment?.stripeCheckoutSessionId === session.id) return current.payment;
+    if (current.payment?.updatedAt.getTime() !== booking.payment?.updatedAt.getTime() ||
+        current.status !== booking.status || (current.payment && !["PENDING", "FAILED"].includes(current.payment.status))) {
+      throw new AppError("Booking payment changed. Refresh the booking.", 409, "PAYMENT_CHANGED");
+    }
+    const data = {
+      amount: booking.fareEstimate, currency: "CAD", status: PaymentStatus.PENDING,
+      providerReference: session.id, stripeCheckoutSessionId: session.id, stripePaymentIntentId: null,
+      authorizedAmount: null, capturedAmount: null, authorizedAt: null, capturedAt: null,
+      authorizationReleasedAt: null, notes: "Stripe Checkout session created."
+    };
+    return tx.payment.upsert({ where: { bookingId: booking.id }, create: { ...data, bookingId: booking.id }, update: data });
+  });
+  return { session, payment };
 }
 
 async function getCustomerOwnedBooking(bookingId: string, userId: string) {
@@ -386,13 +479,13 @@ async function getCustomerOwnedBooking(bookingId: string, userId: string) {
 function paymentStatusFromStripe(session: StripeCheckoutSession, intent: StripePaymentIntent | null): PaymentStatus {
   if (intent?.status === "requires_capture") return PaymentStatus.AUTHORIZED;
   if (intent?.status === "succeeded") return PaymentStatus.CAPTURED;
-  if (intent?.status === "canceled") return PaymentStatus.AUTHORIZATION_RELEASED;
+  if (intent?.status === "canceled") return session.status === "expired" ? PaymentStatus.FAILED : PaymentStatus.AUTHORIZATION_RELEASED;
   if (intent && ["requires_payment_method", "requires_action", "processing"].includes(intent.status)) return PaymentStatus.PENDING;
   if (session.status === "expired") return PaymentStatus.FAILED;
   return PaymentStatus.PENDING;
 }
 
-export async function syncPaymentRecord(bookingId: string, sessionId: string) {
+export async function syncPaymentRecord(bookingId: string, sessionId: string, verifiedSession?: StripeCheckoutSession) {
   const booking = await prisma.booking.findUnique({
     where: { id: bookingId },
     include: {
@@ -404,7 +497,11 @@ export async function syncPaymentRecord(bookingId: string, sessionId: string) {
     throw new AppError("Booking not found", 404, "BOOKING_NOT_FOUND");
   }
 
-  const session = await retrieveStripeCheckoutSession(sessionId);
+  const activeId = checkoutId(booking.payment);
+  if (booking.payment && (booking.status === "CANCELLED" || (activeId && activeId !== sessionId))) {
+    return booking.payment;
+  }
+  const session = verifiedSession ?? await retrieveStripeCheckoutSession(sessionId);
 
   if (session.client_reference_id && session.client_reference_id !== bookingId) {
     throw new AppError("This checkout session does not belong to the requested booking", 409, "PAYMENT_BOOKING_MISMATCH");
@@ -421,58 +518,36 @@ export async function syncPaymentRecord(bookingId: string, sessionId: string) {
       : proposedStatus;
   const now = new Date();
 
-  const payment = await prisma.payment.upsert({
-    where: { bookingId },
-    create: {
-      bookingId,
-      amount: booking.fareEstimate,
-      currency: "CAD",
-      status: nextStatus,
-      providerReference: session.id,
-      stripeCheckoutSessionId: session.id,
-      stripePaymentIntentId: paymentIntent?.id,
-      authorizedAmount: nextStatus === PaymentStatus.AUTHORIZED && paymentIntent ? paymentIntent.amount / 100 : null,
-      capturedAmount: nextStatus === PaymentStatus.CAPTURED && paymentIntent ? (paymentIntent.amount_received ?? paymentIntent.amount) / 100 : null,
-      authorizedAt: nextStatus === PaymentStatus.AUTHORIZED ? now : null,
-      capturedAt: nextStatus === PaymentStatus.CAPTURED ? now : null,
-      authorizationReleasedAt: nextStatus === PaymentStatus.AUTHORIZATION_RELEASED ? now : null,
-      recordedAt: nextStatus === PaymentStatus.CAPTURED ? now : null,
-      notes:
-        nextStatus === PaymentStatus.AUTHORIZED
-          ? "Stripe card authorization confirmed; capture occurs when a driver accepts."
-          : nextStatus === PaymentStatus.CAPTURED
-          ? "Stripe card authorization captured after driver acceptance."
-          : nextStatus === PaymentStatus.AUTHORIZATION_RELEASED
-            ? "Stripe card authorization released."
-          : nextStatus === PaymentStatus.FAILED
-            ? "Stripe Checkout session expired before payment completed."
-            : "Awaiting Stripe Checkout payment completion."
-    },
-    update: {
-      amount: booking.fareEstimate,
-      currency: "CAD",
-      status: nextStatus,
-      providerReference: session.id,
-      stripeCheckoutSessionId: session.id,
-      stripePaymentIntentId: paymentIntent?.id ?? booking.payment?.stripePaymentIntentId,
-      authorizedAmount: nextStatus === PaymentStatus.AUTHORIZED ? paymentIntent!.amount / 100 : booking.payment?.authorizedAmount,
-      capturedAmount: nextStatus === PaymentStatus.CAPTURED ? (paymentIntent!.amount_received ?? paymentIntent!.amount) / 100 : booking.payment?.capturedAmount,
-      authorizedAt: nextStatus === PaymentStatus.AUTHORIZED ? booking.payment?.authorizedAt ?? now : booking.payment?.authorizedAt,
-      capturedAt: nextStatus === PaymentStatus.CAPTURED ? booking.payment?.capturedAt ?? now : booking.payment?.capturedAt,
-      authorizationReleasedAt: nextStatus === PaymentStatus.AUTHORIZATION_RELEASED ? booking.payment?.authorizationReleasedAt ?? now : booking.payment?.authorizationReleasedAt,
-      recordedAt: nextStatus === PaymentStatus.CAPTURED ? booking.payment?.recordedAt ?? now : booking.payment?.recordedAt,
-      notes:
-        nextStatus === PaymentStatus.AUTHORIZED
-          ? "Stripe card authorization confirmed; capture occurs when a driver accepts."
-          : nextStatus === PaymentStatus.CAPTURED
-          ? "Stripe card authorization captured after driver acceptance."
-          : nextStatus === PaymentStatus.AUTHORIZATION_RELEASED
-            ? "Stripe card authorization released."
-          : nextStatus === PaymentStatus.FAILED
-            ? "Stripe Checkout session expired before payment completed."
-            : "Awaiting Stripe Checkout payment completion."
-    }
-  });
+  if (booking.payment && isPaymentAuthorizedForDispatch(booking.payment.status) &&
+      !isPaymentAuthorizedForDispatch(proposedStatus)) return booking.payment;
+  const data = {
+    amount: booking.fareEstimate,
+    currency: "CAD",
+    status: nextStatus,
+    providerReference: session.id,
+    stripeCheckoutSessionId: session.id,
+    stripePaymentIntentId: paymentIntent?.id ?? booking.payment?.stripePaymentIntentId,
+    authorizedAmount: nextStatus === PaymentStatus.AUTHORIZED && paymentIntent ? paymentIntent.amount / 100 : booking.payment?.authorizedAmount,
+    capturedAmount: nextStatus === PaymentStatus.CAPTURED && paymentIntent ? (paymentIntent.amount_received ?? paymentIntent.amount) / 100 : booking.payment?.capturedAmount,
+    authorizedAt: nextStatus === PaymentStatus.AUTHORIZED ? booking.payment?.authorizedAt ?? now : booking.payment?.authorizedAt,
+    capturedAt: nextStatus === PaymentStatus.CAPTURED ? booking.payment?.capturedAt ?? now : booking.payment?.capturedAt,
+    authorizationReleasedAt: nextStatus === PaymentStatus.AUTHORIZATION_RELEASED ? booking.payment?.authorizationReleasedAt ?? now : booking.payment?.authorizationReleasedAt,
+    recordedAt: nextStatus === PaymentStatus.CAPTURED ? booking.payment?.recordedAt ?? now : booking.payment?.recordedAt,
+    notes:
+      nextStatus === PaymentStatus.AUTHORIZED
+        ? "Stripe card authorization confirmed; capture occurs when a driver accepts."
+        : nextStatus === PaymentStatus.CAPTURED
+        ? "Stripe card authorization captured after driver acceptance."
+        : nextStatus === PaymentStatus.AUTHORIZATION_RELEASED
+          ? "Stripe card authorization released."
+        : nextStatus === PaymentStatus.FAILED
+          ? "Stripe Checkout session expired before payment completed."
+          : "Awaiting Stripe Checkout payment completion."
+  };
+  // An older browser refresh must not overwrite a webhook or expiry that won the race.
+  const payment = booking.payment
+    ? await prisma.payment.update({ where: { id: booking.payment.id, updatedAt: booking.payment.updatedAt }, data })
+    : await prisma.payment.create({ data: { bookingId, ...data } });
 
   sendGuestPaymentSuccessEmail(bookingId, booking.payment?.status, nextStatus);
 
@@ -492,11 +567,12 @@ async function synchronizePaymentIntent(intent: StripePaymentIntent) {
     : intent.status === "succeeded"
       ? PaymentStatus.CAPTURED
       : intent.status === "canceled"
-        ? PaymentStatus.AUTHORIZATION_RELEASED
+        ? (payment.authorizedAt ? PaymentStatus.AUTHORIZATION_RELEASED : PaymentStatus.FAILED)
         : intent.status === "requires_payment_method"
           ? PaymentStatus.FAILED
           : PaymentStatus.PENDING;
   if (isPaymentCaptured(payment.status) && status !== PaymentStatus.CAPTURED) return;
+  if (payment.status === PaymentStatus.FAILED && status === PaymentStatus.FAILED) return;
   await prisma.payment.update({
     where: { id: payment.id },
     data: {
@@ -727,8 +803,9 @@ paymentsRoutes.get(
       where: { bookingId }
     });
 
-    if (payment?.method !== BookingPaymentMethod.INTERAC && payment?.providerReference && payment.status === PaymentStatus.PENDING && env.STRIPE_SECRET_KEY) {
-      payment = await syncPaymentRecord(bookingId, payment.providerReference);
+    const sessionId = checkoutId(payment);
+    if (sessionId && payment?.status === PaymentStatus.PENDING && env.STRIPE_SECRET_KEY) {
+      payment = await syncPaymentRecord(bookingId, sessionId);
     }
 
     response.json(payment);
@@ -883,7 +960,7 @@ paymentsRoutes.post(
       return;
     }
 
-    const session = await createStripeCheckoutSession({
+    const { session, payment } = await startBookingCheckout(booking, {
       bookingId: booking.id,
       amount: booking.fareEstimate,
       currency: "CAD",
@@ -897,35 +974,6 @@ paymentsRoutes.post(
       cancelReturnUrl: input.cancelReturnUrl,
       manualCapture: true,
       publicApiBaseUrl: getPublicApiBaseUrl(request)
-    });
-
-    const payment = await prisma.payment.upsert({
-      where: {
-        bookingId: booking.id
-      },
-      create: {
-        bookingId: booking.id,
-        amount: booking.fareEstimate,
-        currency: "CAD",
-        status: PaymentStatus.PENDING,
-        providerReference: session.id,
-        stripeCheckoutSessionId: session.id,
-        notes: "Stripe Checkout session created."
-      },
-      update: {
-        amount: booking.fareEstimate,
-        currency: "CAD",
-        status: PaymentStatus.PENDING,
-        providerReference: session.id,
-        stripeCheckoutSessionId: session.id,
-        stripePaymentIntentId: null,
-        authorizedAmount: null,
-        capturedAmount: null,
-        authorizedAt: null,
-        capturedAt: null,
-        authorizationReleasedAt: null,
-        notes: "Stripe Checkout session created."
-      }
     });
 
     response.status(201).json({
@@ -943,6 +991,8 @@ paymentsRoutes.post(
     const bookingId = paramValue(request.params.bookingId);
     const booking = await getCustomerOwnedBooking(bookingId, request.auth!.userId);
 
+    assertPaymentWindowOpen(booking);
+    const deadline = paymentDeadlineForBooking(booking);
     if (booking.payment?.method === BookingPaymentMethod.INTERAC && booking.adminAssistedAt) {
       response.json({
         payment: booking.payment,
@@ -951,7 +1001,7 @@ paymentsRoutes.post(
           reference: booking.payment.providerReference,
           amount: booking.payment.amount,
           currency: booking.payment.currency,
-          expiresAt: null
+          expiresAt: deadline
         }
       });
       return;
@@ -973,9 +1023,10 @@ paymentsRoutes.post(
       booking.payment.providerReference === reference &&
       booking.payment.interacInstructionsExpiresAt &&
       booking.payment.interacInstructionsExpiresAt > now;
-    const expiresAt = hasActiveInstructions
+    const instructionExpiry = hasActiveInstructions
       ? booking.payment!.interacInstructionsExpiresAt!
       : new Date(now.getTime() + bookingInteracInstructionsTtlMs);
+    const expiresAt = booking.status === "AWAITING_PAYMENT" && deadline < instructionExpiry ? deadline : instructionExpiry;
     const payment = await prisma.payment.upsert({
       where: { bookingId: booking.id },
       create: {
@@ -1070,7 +1121,7 @@ paymentsRoutes.post(
       throw new AppError("This booking uses Interac e-Transfer and has no Stripe payment session.", 409, "INTERAC_PAYMENT_REQUIRED");
     }
 
-    const sessionId = input.sessionId ?? existing?.providerReference;
+    const sessionId = input.sessionId ?? checkoutId(existing);
     if (!sessionId) {
       throw new AppError("No Stripe checkout session is linked to this booking yet.", 409, "PAYMENT_SESSION_MISSING");
     }

@@ -1,3 +1,4 @@
+import { paymentDeadlineForBooking } from "../payments/booking-payment-window.js";
 import { BookingDispatchStatus, BookingStatus, MembershipTier, PaymentStatus } from "@prisma/client";
 import { appConfig, buildActivationWindow, isTripWindowActive } from "../../lib/app-config.js";
 import { AppError } from "../../common/AppError.js";
@@ -736,7 +737,7 @@ export async function findMatchingAwaitingPaymentBooking(input: {
     const paymentCanContinue = !booking.payment || booking.payment.status === PaymentStatus.PENDING;
 
     return (
-      paymentCanContinue &&
+      paymentCanContinue && paymentDeadlineForBooking(booking) > new Date() &&
       normalizeBookingText(booking.pickupLocation) === normalizeBookingText(input.pickupLocation) &&
       normalizeBookingText(booking.destinationLocation) === normalizeBookingText(input.destinationLocation) &&
       Math.abs(Number(booking.pickupLat) - input.pickupLat) < 0.00001 &&

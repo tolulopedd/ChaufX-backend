@@ -32,7 +32,6 @@ async function retryOutstandingPaidBookings() {
   try {
     await dispatchOutstandingPaidBookings();
     await releaseExpiredAuthorizedBookings();
-    await cancelExpiredUnpaidAssistedBookings();
     await retryPendingPushNotifications();
   } catch (error) {
     // A retry failure must not take the API offline; the next interval will retry it.
@@ -58,7 +57,12 @@ async function processTripLifecycle() {
   }
 }
 
+function expireUnpaidBookings() {
+  void cancelExpiredUnpaidAssistedBookings().catch((error) => console.error("Unable to expire unpaid bookings", error));
+}
+
 const paidBookingDispatchTimer = setInterval(() => {
+  expireUnpaidBookings();
   void retryOutstandingPaidBookings();
 }, paidBookingDispatchIntervalMs);
 paidBookingDispatchTimer.unref();
@@ -77,6 +81,7 @@ io.on("connection", (socket) => {
 async function boot() {
   await prisma.$connect();
 
+  expireUnpaidBookings();
   await retryOutstandingPaidBookings();
   await processTripLifecycle();
 

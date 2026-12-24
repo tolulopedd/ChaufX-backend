@@ -1,3 +1,6 @@
+import type { Payment } from "@prisma/client";
+import { assertPaymentWindowOpen, bookingPaymentWindowMs, paymentDeadlineForBooking } from "../payments/booking-payment-window.js";
+import { confirmUnpaidCheckout } from "../payments/payments.routes.js";
 import {
   AccountStatus,
   BookingPaymentMethod,
@@ -114,16 +117,23 @@ type CancelledPendingPaymentBooking = {
   customerUserId: string;
   customerEmail: string;
   customerName: string;
+  assisted: boolean;
 };
 
 async function cancelUnpaidBooking(
   bookingId: string,
-  reason: string
+  reason: string,
+  candidate: { payment: Payment | null },
+  expired: boolean
 ): Promise<CancelledPendingPaymentBooking | null> {
+  if (candidate.payment && (!["PENDING", "FAILED"].includes(candidate.payment.status) ||
+      candidate.payment.interacTransferConfirmedAt)) return null;
+  if (!await confirmUnpaidCheckout(bookingId, candidate.payment)) return null;
   return prisma.$transaction(async (tx) => {
     // Payment confirmation and cancellation can be actioned at nearly the
     // same time. Lock the booking so only one terminal transition wins.
     await tx.$queryRaw`SELECT id FROM "Booking" WHERE id = ${bookingId} FOR UPDATE`;
+    await tx.$queryRaw`SELECT id FROM "Payment" WHERE "bookingId" = ${bookingId} FOR UPDATE`;
     const booking = await tx.booking.findUnique({
       where: { id: bookingId },
       include: { payment: true, customer: { include: { user: true } }, guestBooking: true }
@@ -132,7 +142,14 @@ async function cancelUnpaidBooking(
       !booking ||
       booking.status !== BookingStatus.AWAITING_PAYMENT ||
       booking.assignedDriverId ||
-      (booking.payment && booking.payment.status !== PaymentStatus.PENDING)
+      (expired && paymentDeadlineForBooking(booking) > new Date()) ||
+      booking.payment?.id !== candidate.payment?.id ||
+      booking.payment?.updatedAt.getTime() !== candidate.payment?.updatedAt.getTime() ||
+      booking.payment?.stripeCheckoutSessionId !== candidate.payment?.stripeCheckoutSessionId ||
+      booking.payment?.stripePaymentIntentId !== candidate.payment?.stripePaymentIntentId ||
+      booking.payment?.providerReference !== candidate.payment?.providerReference ||
+      booking.payment?.interacTransferConfirmedAt ||
+      (booking.payment && booking.payment.status !== PaymentStatus.PENDING && booking.payment.status !== PaymentStatus.FAILED)
     ) {
       return null;
     }
@@ -156,6 +173,7 @@ async function cancelUnpaidBooking(
 
     return {
       id: booking.id,
+      assisted: Boolean(booking.adminAssistedAt),
       customerUserId: booking.customer.userId,
       customerEmail: booking.guestBooking?.email ?? booking.customer.user.email,
       customerName: booking.guestBooking?.fullName ?? booking.customer.user.fullName
@@ -170,11 +188,11 @@ async function notifyPendingPaymentBookingCancellation(
 ) {
   const expired = reason === "PAYMENT_WINDOW_EXPIRED";
   const message = expired
-    ? "Your booking was cancelled because payment was not received before its scheduled start time."
+    ? "Your booking was cancelled because payment was not completed within 15 minutes or before scheduled pickup, whichever came first."
     : "Your booking was cancelled before payment was confirmed.";
   await createAuditLog({
     actorId,
-    action: expired ? "ADMIN_ASSISTED_BOOKING_PAYMENT_EXPIRED" : "ADMIN_ASSISTED_BOOKING_CANCELLED",
+    action: expired ? (booking.assisted ? "ADMIN_ASSISTED_BOOKING_PAYMENT_EXPIRED" : "BOOKING_PAYMENT_EXPIRED") : "ADMIN_ASSISTED_BOOKING_CANCELLED",
     entityType: "Booking",
     entityId: booking.id,
     details: { reason }
@@ -195,24 +213,47 @@ async function notifyPendingPaymentBookingCancellation(
   }).catch((error) => console.error("Unable to send pending-payment booking cancellation email", error));
 }
 
-/** Cancels unpaid, unassigned bookings once their scheduled start time passes. */
-export async function cancelExpiredUnpaidAssistedBookings(limit = 25) {
+// Rotate through batches so unresolved Stripe checks cannot block newer bookings.
+let lastCheckedId: string | undefined;
+
+let expirySweep: Promise<number> | undefined;
+
+export function cancelExpiredUnpaidAssistedBookings(limit = 25) {
+  expirySweep ??= sweepUnpaidBookings(limit).finally(() => { expirySweep = undefined; });
+  return expirySweep;
+}
+
+async function sweepUnpaidBookings(limit: number) {
+  const now = new Date();
   const candidates = await prisma.booking.findMany({
     where: {
       status: BookingStatus.AWAITING_PAYMENT,
       assignedDriverId: null,
-      scheduledStartAt: { lte: new Date() }
+      id: lastCheckedId ? { gt: lastCheckedId } : undefined,
+      OR: [
+        { createdAt: { lte: new Date(now.getTime() - bookingPaymentWindowMs) } },
+        { requestType: "LATER", scheduledStartAt: { lte: now } }
+      ],
+      AND: [{ OR: [
+        { payment: null },
+        { payment: { is: { status: { in: ["PENDING", "FAILED"] }, interacTransferConfirmedAt: null } } }
+      ] }]
     },
-    select: { id: true },
-    orderBy: { scheduledStartAt: "asc" },
+    select: { id: true, payment: true },
+    orderBy: { id: "asc" },
     take: limit
   });
+  lastCheckedId = candidates.length === limit ? candidates.at(-1)?.id : undefined;
   let cancelled = 0;
   for (const candidate of candidates) {
-    const booking = await cancelUnpaidBooking(candidate.id, "Payment was not completed before the scheduled start time.");
-    if (!booking) continue;
-    cancelled += 1;
-    await notifyPendingPaymentBookingCancellation(booking, "PAYMENT_WINDOW_EXPIRED");
+    try {
+      const booking = await cancelUnpaidBooking(candidate.id, "Booking payment window expired.", candidate, true);
+      if (!booking) continue;
+      cancelled += 1;
+      await notifyPendingPaymentBookingCancellation(booking, "PAYMENT_WINDOW_EXPIRED");
+    } catch (error) {
+      console.error("Unable to process booking expiry", candidate.id, error);
+    }
   }
   return cancelled;
 }
@@ -234,11 +275,11 @@ function assistedBookingEmail(input: {
   const route = `${escapeHtml(input.pickupLocation)}${input.destinationLocation === "Destination to be confirmed" ? "" : ` to ${escapeHtml(input.destinationLocation)}`}`;
   const date = input.scheduledStartAt.toLocaleString("en-CA", { dateStyle: "medium", timeStyle: "short" });
   const amount = `$${input.amount.toFixed(2)} CAD`;
-  const text = `Hello ${firstNameFromFullName(input.fullName)},\n\nYour ChaufX booking is awaiting payment.\n\nBooking reference: ${input.reference}\nTrip: ${input.pickupLocation}${input.destinationLocation === "Destination to be confirmed" ? "" : ` to ${input.destinationLocation}`}\nDate and time: ${date}\nDuration: ${input.hours} hours\nAmount payable: ${amount}\n\nSend an Interac e-Transfer to ${interacRecipientEmail}. Include ${input.reference} in the transfer message. Your booking is activated and routed to drivers only after ChaufX confirms receipt.\n\nChaufX Team`;
+  const text = `Hello ${firstNameFromFullName(input.fullName)},\n\nYour ChaufX booking is awaiting payment. Please pay within 15 minutes or before scheduled pickup, whichever comes first.\n\nBooking reference: ${input.reference}\nTrip: ${input.pickupLocation}${input.destinationLocation === "Destination to be confirmed" ? "" : ` to ${input.destinationLocation}`}\nDate and time: ${date}\nDuration: ${input.hours} hours\nAmount payable: ${amount}\n\nSend an Interac e-Transfer to ${interacRecipientEmail}. Include ${input.reference} in the transfer message. Your booking is activated and routed to drivers only after ChaufX confirms receipt.\n\nChaufX Team`;
   return {
     subject: `ChaufX booking payment instructions — ${input.reference}`,
     text,
-    html: `<div style="font-family:Arial,sans-serif;color:#0f172a;line-height:1.6;max-width:620px"><p>Hello ${firstName},</p><p>Your ChaufX booking is awaiting payment.</p><p><strong>Booking reference:</strong> ${input.reference}<br/><strong>Trip:</strong> ${route}<br/><strong>Date and time:</strong> ${date}<br/><strong>Duration:</strong> ${input.hours} hours<br/><strong>Amount payable:</strong> ${amount}</p><p>Send an Interac e-Transfer to <strong>${interacRecipientEmail}</strong>. Include <strong>${input.reference}</strong> in the transfer message.</p><p>Your booking is activated and routed to drivers only after ChaufX confirms receipt.</p><p>ChaufX Team</p></div>`
+    html: `<div style="font-family:Arial,sans-serif;color:#0f172a;line-height:1.6;max-width:620px"><p>Hello ${firstName},</p><p>Your ChaufX booking is awaiting payment. Please pay within 15 minutes or before scheduled pickup, whichever comes first.</p><p><strong>Booking reference:</strong> ${input.reference}<br/><strong>Trip:</strong> ${route}<br/><strong>Date and time:</strong> ${date}<br/><strong>Duration:</strong> ${input.hours} hours<br/><strong>Amount payable:</strong> ${amount}</p><p>Send an Interac e-Transfer to <strong>${interacRecipientEmail}</strong>. Include <strong>${input.reference}</strong> in the transfer message.</p><p>Your booking is activated and routed to drivers only after ChaufX confirms receipt.</p><p>ChaufX Team</p></div>`
   };
 }
 
@@ -1703,6 +1744,9 @@ adminRoutes.post(
       vehicleDetails: input.vehicleDetails,
       zoneCode: input.zoneCode
     });
+    if (existing && !existing.adminAssistedAt) {
+      throw new AppError("An existing customer booking is awaiting payment.", 409, "BOOKING_PAYMENT_PENDING");
+    }
     const booking = existing ?? await createBookingRecord({
       customerId: customer.customerProfile.id,
       customerUserId: customer.id,
@@ -1815,6 +1859,7 @@ adminRoutes.post(
     })) {
       throw new AppError("This booking cannot be activated from its current payment state.", 409, "PAYMENT_CONFIRMATION_NOT_ALLOWED");
     }
+    assertPaymentWindowOpen(payment.booking);
     const amountReceived = input.amount ?? payment.amount;
     const receivedAt = input.receivedAt ?? new Date();
     const paymentReference = input.paymentReference ?? payment.providerReference ?? assistedBookingReference(bookingId);
@@ -1856,7 +1901,11 @@ adminRoutes.post(
   "/admin/assisted-bookings/:bookingId/cancel",
   asyncHandler(async (request, response) => {
     const bookingId = paramValue(request.params.bookingId);
-    const booking = await cancelUnpaidBooking(bookingId, "Cancelled by an admin before payment was completed.");
+    const candidate = await prisma.booking.findFirst({
+      where: { id: bookingId, status: "AWAITING_PAYMENT", assignedDriverId: null },
+      select: { payment: true }
+    });
+    const booking = candidate && await cancelUnpaidBooking(bookingId, "Cancelled by an admin before payment was completed.", candidate, false);
     if (!booking) {
       throw new AppError("Only unpaid admin-assisted bookings can be cancelled.", 409, "ASSISTED_BOOKING_CANCELLATION_NOT_ALLOWED");
     }
@@ -1868,9 +1917,6 @@ adminRoutes.post(
 adminRoutes.get(
   "/admin/bookings",
   asyncHandler(async (_request, response) => {
-    // Run a small sweep on the operational listing too, so an expired unpaid
-    // booking disappears immediately when an admin returns to this screen.
-    await cancelExpiredUnpaidAssistedBookings();
     const bookings = await prisma.booking.findMany({
       include: {
         customer: {

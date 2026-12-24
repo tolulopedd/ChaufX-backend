@@ -350,7 +350,7 @@ bookingsRoutes.post(
       userId: request.auth!.userId,
       type: "BOOKING_SUBMITTED",
       title: "Payment required",
-      body: "Your booking has been created. Complete payment before driver matching can begin.",
+      body: "Your booking has been created. Complete payment within 15 minutes or before scheduled pickup, whichever comes first.",
       channel: "IN_APP",
       meta: {
         bookingId: booking.id,
