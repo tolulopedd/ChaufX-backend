@@ -36,3 +36,18 @@ export async function sendTransactionalEmail(message: TransactionalEmail) {
     delivered: true as const
   };
 }
+
+// Each recipient gets a private plain-text message with no shared address list.
+export async function sendEmailBatch(recipients: string[], subject: string, text: string, key: string) {
+  const response = await fetch("https://api.resend.com/emails/batch", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.RESEND_API_KEY}`, "Content-Type": "application/json", "Idempotency-Key": key },
+    body: JSON.stringify(recipients.map(to => ({ from: env.EMAIL_FROM, to: [to], subject, text }))),
+    signal: AbortSignal.timeout(15000)
+  });
+  if (!response.ok) throw new Error("Email batch was not accepted");
+  const result = await response.json() as { data?: { id: string }[] };
+  if (!Array.isArray(result.data) || result.data.length !== recipients.length || !result.data.every(item => item.id)) {
+    throw new Error("Incomplete email batch confirmation");
+  }
+}

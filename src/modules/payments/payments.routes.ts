@@ -621,11 +621,10 @@ export const stripeWebhookHandler = asyncHandler(async (request, response) => {
   response.json({ received: true });
 });
 
-/** Releases holds after one hour of Book Now matching, or two hours of scheduled matching (whichever comes first before the scheduled start). */
+/** Releases holds after one hour of Book Now matching, or at the scheduled pickup. */
 export async function releaseExpiredAuthorizedBookings(limit: number = 25) {
   const now = new Date();
   const bookNowExpiry = new Date(now.getTime() - 60 * 60_000);
-  const scheduledExpiry = new Date(now.getTime() - 2 * 60 * 60_000);
   const candidates = await prisma.booking.findMany({
     where: {
       status: { in: [BookingStatus.AWAITING_PAYMENT, BookingStatus.PENDING] },
@@ -641,19 +640,7 @@ export async function releaseExpiredAuthorizedBookings(limit: number = 25) {
             }
           }
         },
-        {
-          requestType: "LATER",
-          OR: [
-            { scheduledStartAt: { lte: now } },
-            {
-              payment: {
-                is: {
-                  OR: [{ authorizedAt: { lte: scheduledExpiry } }, { authorizedAt: null, createdAt: { lte: scheduledExpiry } }]
-                }
-              }
-            }
-          ]
-        }
+        { requestType: "LATER", scheduledStartAt: { lte: now } }
       ]
     },
     include: { payment: true, customer: { select: { userId: true } } },
@@ -689,7 +676,7 @@ export async function releaseExpiredAuthorizedBookings(limit: number = 25) {
       const now = new Date();
       await tx.payment.update({
         where: { id: booking.payment.id },
-        data: { status: PaymentStatus.AUTHORIZATION_RELEASED, authorizationReleasedAt: now, notes: "Card authorization released because no driver accepted within two hours." }
+        data: { status: PaymentStatus.AUTHORIZATION_RELEASED, authorizationReleasedAt: now, notes: "Card authorization released because the matching window ended without a driver." }
       });
       await tx.booking.update({ where: { id: booking.id }, data: { status: BookingStatus.CANCELLED, cancelledAt: now } });
       await releaseFirstRidePromotion(tx, booking.id);

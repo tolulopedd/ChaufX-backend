@@ -4,7 +4,6 @@ import {
   haversineDistanceKm,
   inferServiceRegion,
   isDriverReachable,
-  bookingDispatchExpiresAt,
   mapStateForBooking,
   unacceptedBookingExpiresAt,
   windowsOverlap
@@ -127,12 +126,14 @@ describe("booking.service", () => {
     expect(isDriverReachable(new Date("2026-10-09T11:00:00.000Z"), 0, now)).toBe(false);
   });
 
-  it("assigns an explicit response deadline to each booking offer", () => {
-    const offeredAt = new Date("2026-10-09T12:00:00.000Z");
-    expect(bookingDispatchExpiresAt(offeredAt).getTime()).toBeGreaterThan(offeredAt.getTime());
+  it("keeps Book Now open beyond its provisional pickup for a full hour after payment", () => {
+    const createdAt = new Date("2026-10-09T12:00:00Z");
+    expect(unacceptedBookingExpiresAt({
+      requestType: "NOW", scheduledStartAt: new Date("2026-10-09T12:05:00Z"), createdAt, authorizedAt: null
+    }).toISOString()).toBe("2026-10-09T13:00:00.000Z");
   });
 
-  it("expires Book Now after one hour and scheduled requests after two hours or at their start time", () => {
+  it("expires Book Now after one hour and keeps scheduled requests until pickup", () => {
     const authorizedAt = new Date("2026-10-10T10:00:00.000Z");
     const scheduledStartAt = new Date("2026-10-11T10:00:00.000Z");
 
@@ -147,7 +148,7 @@ describe("booking.service", () => {
       scheduledStartAt,
       authorizedAt,
       createdAt: authorizedAt
-    }).toISOString()).toBe("2026-10-10T12:00:00.000Z");
+    }).toISOString()).toBe("2026-10-11T10:00:00.000Z");
 
     const nearerStart = new Date("2026-10-10T11:30:00.000Z");
     expect(unacceptedBookingExpiresAt({

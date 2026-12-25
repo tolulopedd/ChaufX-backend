@@ -1,3 +1,4 @@
+import { audienceEmail } from "./audience-email.js";
 import type { Payment } from "@prisma/client";
 import { assertPaymentWindowOpen, bookingPaymentWindowMs, paymentDeadlineForBooking } from "../payments/booking-payment-window.js";
 import { confirmUnpaidCheckout } from "../payments/payments.routes.js";
@@ -51,6 +52,7 @@ import { NotificationChannel, NotificationType } from "@prisma/client";
 export const adminRoutes = Router();
 
 adminRoutes.use(requireAuth, requireRole(["admin"]));
+adminRoutes.use("/admin/audience-email", audienceEmail);
 
 const canadaRegions = [
   "Alberta",

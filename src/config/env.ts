@@ -34,7 +34,6 @@ const schema = z.object({
   // stays signed in while an unused or lost device naturally expires.
   DRIVER_REFRESH_TOKEN_TTL_DAYS: z.coerce.number().int().positive().default(90),
   CUSTOMER_REFRESH_TOKEN_TTL_DAYS: z.coerce.number().int().positive().default(90),
-  BOOKING_REQUEST_TIMEOUT_SECONDS: z.coerce.number().int().min(15).max(300).default(45),
   BOOKING_DISPATCH_SWEEP_INTERVAL_SECONDS: z.coerce.number().int().min(5).max(60).default(15),
   DRIVER_HEARTBEAT_INTERVAL_SECONDS: z.coerce.number().int().min(15).max(300).default(60),
   DRIVER_REACHABILITY_GRACE_SECONDS: z.coerce.number().int().min(30).max(3600).default(300),

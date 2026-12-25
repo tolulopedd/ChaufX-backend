@@ -985,3 +985,15 @@ model ContactMessageReply {
 
   @@index([contactMessageId, createdAt])
 }
+
+model AdminEmailTemplate {
+  id        String   @id @default(uuid())
+  name      String
+  audience  UserRole
+  subject   String
+  body      String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([audience, name])
+}

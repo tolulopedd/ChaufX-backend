@@ -1,5 +1,6 @@
+import { openOfferFilter, offerPreview } from "./booking-dispatch.js";
 import { buildActivationWindow } from "../../lib/app-config.js";
-import { BookingDispatchStatus, BookingStatus, PaymentStatus } from "@prisma/client";
+import { BookingDispatchStatus, BookingStatus, PaymentStatus, type Prisma } from "@prisma/client";
 import { Router } from "express";
 import { z } from "zod";
 import { asyncHandler, paramValue } from "../../lib/http.js";
@@ -171,7 +172,56 @@ function isVerifiedCustomer(customer: any) {
   );
 }
 
+function driverBookingInclude(driverId: string) {
+  return {
+    customer: {
+      select: {
+        createdAt: true,
+        dateOfBirth: true,
+        primaryAddress: true,
+        emergencyContactName: true,
+        emergencyContactPhone: true,
+        vehicleComplianceConfirmedAt: true,
+        termsAcceptedAt: true,
+        privacyPolicyAcceptedAt: true,
+        identityVerificationConsentedAt: true,
+        vehicleAuthorityConfirmedAt: true,
+        identityDocument: { select: { id: true } },
+        user: { select: { fullName: true } },
+        vehicles: {
+          where: { isPrimary: true },
+          select: { make: true, model: true, plateNumber: true, registrationProvince: true },
+          take: 1
+        },
+        _count: {
+          select: {
+            bookings: {
+              where: {
+                status: BookingStatus.COMPLETED,
+                payment: { is: { status: { in: [PaymentStatus.CAPTURED, PaymentStatus.RECORDED] } } }
+              }
+            }
+          }
+        }
+      }
+    },
+    vehicle: { select: { make: true, model: true } },
+    payment: { select: { status: true } },
+    trip: { select: { id: true, status: true, arrivedAt: true, startedAt: true, endedAt: true } },
+    dispatches: {
+      where: {
+        driverId
+      },
+      orderBy: {
+        notifiedAt: "desc"
+      },
+      take: 1
+    }
+  } satisfies Prisma.BookingInclude;
+}
+
 function toDriverBookingResponse(booking: any) {
+  if (booking.status === "PENDING" && !booking.assignedDriverId) return offerPreview(booking);
   const primaryVehicle = booking.vehicle ?? booking.customer.vehicles?.[0] ?? null;
 
   return {
@@ -529,62 +579,10 @@ bookingsRoutes.get(
         where: {
           OR: [
             { assignedDriverId: driver.id },
-            {
-              status: BookingStatus.PENDING,
-              dispatches: {
-                some: {
-                  driverId: driver.id,
-                  status: BookingDispatchStatus.PENDING
-                }
-              }
-            }
+            openOfferFilter(driver.id)
           ]
         },
-        include: {
-          customer: {
-            select: {
-              createdAt: true,
-              dateOfBirth: true,
-              primaryAddress: true,
-              emergencyContactName: true,
-              emergencyContactPhone: true,
-              vehicleComplianceConfirmedAt: true,
-              termsAcceptedAt: true,
-              privacyPolicyAcceptedAt: true,
-              identityVerificationConsentedAt: true,
-              vehicleAuthorityConfirmedAt: true,
-              identityDocument: { select: { id: true } },
-              user: { select: { fullName: true } },
-              vehicles: {
-                where: { isPrimary: true },
-                select: { make: true, model: true, plateNumber: true, registrationProvince: true },
-                take: 1
-              },
-              _count: {
-                select: {
-                  bookings: {
-                    where: {
-                      status: BookingStatus.COMPLETED,
-                      payment: { is: { status: { in: [PaymentStatus.CAPTURED, PaymentStatus.RECORDED] } } }
-                    }
-                  }
-                }
-              }
-            }
-          },
-          vehicle: { select: { make: true, model: true } },
-          payment: { select: { status: true } },
-          trip: { select: { id: true, status: true, arrivedAt: true, startedAt: true, endedAt: true } },
-          dispatches: {
-            where: {
-              driverId: driver.id
-            },
-            orderBy: {
-              notifiedAt: "desc"
-            },
-            take: 1
-          }
-        },
+        include: driverBookingInclude(driver.id),
         orderBy: {
           scheduledStartAt: "asc"
         }
@@ -621,6 +619,16 @@ bookingsRoutes.get(
   "/bookings/:bookingId",
   asyncHandler(async (request, response) => {
     const bookingId = paramValue(request.params.bookingId);
+    if (request.auth!.role === "driver") {
+      const driver = await prisma.driver.findUniqueOrThrow({ where: { userId: request.auth!.userId } });
+      const offer = await prisma.booking.findFirst({
+        where: { id: bookingId, OR: [{ assignedDriverId: driver.id }, openOfferFilter(driver.id)] },
+        include: driverBookingInclude(driver.id)
+      });
+      if (!offer) throw new AppError("Trip unavailable", 404, "BOOKING_UNAVAILABLE");
+      response.json(toDriverBookingResponse(offer));
+      return;
+    }
     const booking = await prisma.booking.findUniqueOrThrow({
       where: { id: bookingId },
       include: {
@@ -653,10 +661,6 @@ bookingsRoutes.post(
       where: { userId: request.auth!.userId }
     });
 
-    if (!driver.availabilityStatus) {
-      throw new AppError("Go Online before accepting a booking request", 409, "DRIVER_OFFLINE");
-    }
-
     await expireTimedOutDispatches(bookingId);
 
     const booking = await prisma.booking.findUniqueOrThrow({
@@ -668,7 +672,8 @@ bookingsRoutes.post(
       throw new AppError("This booking is still awaiting customer payment", 409, "PAYMENT_REQUIRED");
     }
 
-    if (booking.status !== BookingStatus.PENDING) {
+    if (booking.status !== BookingStatus.PENDING || booking.assignedDriverId ||
+        (booking.requestType === "LATER" && booking.scheduledStartAt <= new Date())) {
       throw new AppError("This booking is no longer available", 409, "BOOKING_UNAVAILABLE");
     }
 
@@ -687,10 +692,8 @@ bookingsRoutes.post(
         bookingId: booking.id,
         driverId: driver.id,
         status: BookingDispatchStatus.PENDING,
-        OR: [
-          { expiresAt: { gt: offerClaimedAt } },
-          { expiresAt: null, notifiedAt: { gt: new Date(offerClaimedAt.getTime() - env.BOOKING_REQUEST_TIMEOUT_SECONDS * 1000) } }
-        ]
+        expiresAt: { gt: offerClaimedAt },
+        booking: { status: BookingStatus.PENDING, assignedDriverId: null }
       },
       data: { status: BookingDispatchStatus.ACCEPTED, respondedAt: offerClaimedAt }
     });
@@ -786,7 +789,8 @@ bookingsRoutes.post(
       await tx.bookingDispatch.updateMany({
         where: {
           bookingId: booking.id,
-          status: BookingDispatchStatus.PENDING
+          status: { in: [BookingDispatchStatus.PENDING, BookingDispatchStatus.ACCEPTED] },
+          driverId: { not: driver.id }
         },
         data: {
           status: BookingDispatchStatus.EXPIRED,

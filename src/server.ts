@@ -1,9 +1,10 @@
+import { reconcileBookingOffers } from "./modules/bookings/booking-dispatch.js";
 import { createServer } from "node:http";
 import { Server } from "socket.io";
 import { createApp } from "./app.js";
 import { env } from "./config/env.js";
 import { prisma } from "./lib/prisma.js";
-import { dispatchOutstandingPaidBookings } from "./modules/bookings/booking.service.js";
+import { expireTimedOutDispatches } from "./modules/bookings/booking.service.js";
 import { releaseExpiredAuthorizedBookings } from "./modules/payments/payments.routes.js";
 import { completeExpiredPaidTrips, sendTripExtensionReminders } from "./modules/trips/trip-lifecycle.service.js";
 import { retryPendingPushNotifications } from "./lib/notifications.js";
@@ -30,14 +31,31 @@ async function retryOutstandingPaidBookings() {
 
   dispatchRetryInFlight = true;
   try {
-    await dispatchOutstandingPaidBookings();
+    await expireTimedOutDispatches();
     await releaseExpiredAuthorizedBookings();
-    await retryPendingPushNotifications();
   } catch (error) {
     // A retry failure must not take the API offline; the next interval will retry it.
     console.error("Unable to retry outstanding paid bookings", error);
   } finally {
     dispatchRetryInFlight = false;
+  }
+}
+
+let offerSweepRunning = false;
+async function processBookingOffers() {
+  if (offerSweepRunning) return;
+  offerSweepRunning = true;
+  try {
+    await reconcileBookingOffers();
+  } catch (error) {
+    console.error("Booking dispatch failed", error);
+  }
+  try {
+    await retryPendingPushNotifications();
+  } catch (error) {
+    console.error("Push delivery failed", error);
+  } finally {
+    offerSweepRunning = false;
   }
 }
 
@@ -62,6 +80,7 @@ function expireUnpaidBookings() {
 }
 
 const paidBookingDispatchTimer = setInterval(() => {
+  void processBookingOffers();
   expireUnpaidBookings();
   void retryOutstandingPaidBookings();
 }, paidBookingDispatchIntervalMs);
@@ -81,6 +100,7 @@ io.on("connection", (socket) => {
 async function boot() {
   await prisma.$connect();
 
+  void processBookingOffers();
   expireUnpaidBookings();
   await retryOutstandingPaidBookings();
   await processTripLifecycle();

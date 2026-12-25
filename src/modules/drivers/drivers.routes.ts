@@ -1,10 +1,11 @@
+import { openOfferFilter, offerPreview } from "../bookings/booking-dispatch.js";
 import { PaymentStatus, type Prisma } from "@prisma/client";
 import { Router } from "express";
 import { z } from "zod";
 import { asyncHandler } from "../../lib/http.js";
 import { prisma } from "../../lib/prisma.js";
 import { requireAuth, requireRole } from "../../middleware/auth.js";
-import { dispatchOutstandingPaidBookings, expireTimedOutDispatches } from "../bookings/booking.service.js";
+import { expireTimedOutDispatches } from "../bookings/booking.service.js";
 import { calculateBookingSettlement } from "../settlements/settlement-calculation.js";
 import { env } from "../../config/env.js";
 import { createAuditLog } from "../../lib/audit.js";
@@ -387,10 +388,6 @@ driversRoutes.patch(
       }
     });
 
-    if (availabilityStatus) {
-      await dispatchOutstandingPaidBookings();
-    }
-
     response.json(driver);
   })
 );
@@ -438,10 +435,6 @@ driversRoutes.patch(
       }
     });
 
-    if (driver.availabilityStatus) {
-      await dispatchOutstandingPaidBookings();
-    }
-
     response.json(driver);
   })
 );
@@ -456,15 +449,7 @@ driversRoutes.get(
     });
 
     const bookings = await prisma.booking.findMany({
-      where: {
-        status: "PENDING",
-        dispatches: {
-          some: {
-            driverId: driver.id,
-            status: "PENDING"
-          }
-        }
-      },
+      where: openOfferFilter(driver.id),
       include: {
         dispatches: {
           where: {
@@ -479,6 +464,6 @@ driversRoutes.get(
       take: 25
     });
 
-    response.json(bookings);
+    response.json(bookings.map(offerPreview));
   })
 );

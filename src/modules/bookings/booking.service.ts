@@ -1,9 +1,9 @@
+import { broadcastBooking } from "./booking-dispatch.js";
 import { paymentDeadlineForBooking } from "../payments/booking-payment-window.js";
 import { BookingDispatchStatus, BookingStatus, MembershipTier, PaymentStatus } from "@prisma/client";
 import { appConfig, buildActivationWindow, isTripWindowActive } from "../../lib/app-config.js";
 import { AppError } from "../../common/AppError.js";
 import { prisma } from "../../lib/prisma.js";
-import { notifyUser, notifyUsers } from "../../lib/notifications.js";
 import { isPaymentAuthorizedForDispatch } from "../payments/payment-status.js";
 import { getActiveMembershipHourlyRate } from "../memberships/membership.service.js";
 import { env } from "../../config/env.js";
@@ -13,23 +13,7 @@ const provincePricingPrefix = "PROVINCE::";
 const cityPricingPrefix = "CITY::";
 const fallbackPricingPrefix = "FALLBACK::";
 const fallbackPricingLabel = "Outside configured region";
-const bookNowMatchingWindowMs = 60 * 60_000;
-const scheduledMatchingLeadTimeMs = 2 * 60 * 60_000;
-
-/** The latest point at which an unaccepted authorized booking may remain open. */
-export function unacceptedBookingExpiresAt(input: {
-  requestType: "NOW" | "LATER";
-  scheduledStartAt: Date;
-  authorizedAt: Date | null;
-  createdAt: Date;
-}) {
-  const matchingStartedAt = input.authorizedAt ?? input.createdAt;
-  const matchingWindowMs = input.requestType === "NOW" ? bookNowMatchingWindowMs : scheduledMatchingLeadTimeMs;
-  const matchingDeadline = new Date(matchingStartedAt.getTime() + matchingWindowMs);
-  return input.requestType === "LATER" && input.scheduledStartAt < matchingDeadline
-    ? input.scheduledStartAt
-    : matchingDeadline;
-}
+export { unacceptedBookingExpiresAt } from "./booking-dispatch.js";
 
 const provinceMatchers: Array<{ province: string; patterns: RegExp[] }> = [
   { province: "Alberta", patterns: [/\balberta\b/i, /\bab\b/i] },
@@ -437,18 +421,16 @@ function normalizeServiceArea(value?: string | null) {
 
 const realtimeDispatchFreshnessMinutes = env.DRIVER_REALTIME_LOCATION_FRESHNESS_MINUTES;
 
-export function bookingDispatchExpiresAt(from = new Date()) {
-  return new Date(from.getTime() + env.BOOKING_REQUEST_TIMEOUT_SECONDS * 1000);
-}
-
 export async function expireTimedOutDispatches(bookingId?: string) {
   const now = new Date();
-  const legacyDeadline = new Date(now.getTime() - env.BOOKING_REQUEST_TIMEOUT_SECONDS * 1000);
   const result = await prisma.bookingDispatch.updateMany({
     where: {
       ...(bookingId ? { bookingId } : {}),
       status: BookingDispatchStatus.PENDING,
-      OR: [{ expiresAt: { lte: now } }, { expiresAt: null, notifiedAt: { lte: legacyDeadline } }]
+      OR: [
+        { booking: { requestType: "NOW" }, expiresAt: { lte: now } },
+        { booking: { requestType: "LATER", scheduledStartAt: { lte: now } } }
+      ]
     },
     data: { status: BookingDispatchStatus.EXPIRED, respondedAt: now }
   });
@@ -831,151 +813,9 @@ export async function dispatchBookingToEligibleDrivers(bookingId: string) {
     return { booking, notifiedDrivers: 0, skipped: true as const };
   }
 
-  const activeDispatches = booking.dispatches.filter(
-    (dispatch) => dispatch.status === BookingDispatchStatus.PENDING || dispatch.status === BookingDispatchStatus.ACCEPTED
-  );
-  if (activeDispatches.length > 0) {
-    return { booking, notifiedDrivers: activeDispatches.length, skipped: true as const };
-  }
-
-  if (booking.status === BookingStatus.AWAITING_PAYMENT) {
-    await prisma.booking.update({
-      where: { id: booking.id },
-      data: {
-        status: BookingStatus.PENDING
-      }
-    });
-    booking.status = BookingStatus.PENDING;
-  }
-
-  const eligibleDrivers = await findEligibleDrivers(
-    booking.requestType,
-    booking.zoneCode,
-    booking.scheduledStartAt,
-    booking.expectedDurationMinutes,
-    Number(booking.pickupLat),
-    Number(booking.pickupLng),
-    booking.pickupLocation,
-    Math.max(appConfig.driverDispatchFanout * 5, 50)
-  );
-  // A driver sees each request only once. Later retries can reach newly available drivers.
-  const offeredDriverIds = new Set(booking.dispatches.map((dispatch) => dispatch.driverId));
-  const unofferedDrivers = eligibleDrivers.filter((driver) => !offeredDriverIds.has(driver.id));
-  const drivers = booking.preferredDriverId
-    ? [
-        ...unofferedDrivers.filter((driver) => driver.id === booking.preferredDriverId),
-        ...unofferedDrivers.filter((driver) => driver.id !== booking.preferredDriverId)
-      ].slice(0, appConfig.driverDispatchFanout)
-    : unofferedDrivers.slice(0, appConfig.driverDispatchFanout);
-
-  if (drivers.length) {
-    const expiresAt = bookingDispatchExpiresAt();
-    await prisma.bookingDispatch.createMany({
-      data: drivers.map((driver) => ({
-        bookingId: booking.id,
-        driverId: driver.id,
-        distanceKm: driver.distanceKm,
-        status: BookingDispatchStatus.PENDING,
-        expiresAt
-      })),
-      // Another dispatch attempt may win a race; duplicate offers stay harmless.
-      skipDuplicates: true
-    });
-
-    const pendingOffers = await prisma.bookingDispatch.findMany({
-      where: { bookingId: booking.id, driverId: { in: drivers.map((driver) => driver.id) }, status: BookingDispatchStatus.PENDING },
-      select: { id: true, driverId: true, expiresAt: true }
-    });
-    const offersByDriverId = new Map(pendingOffers.map((offer) => [offer.driverId, offer]));
-
-    await notifyUsers(
-      drivers.filter((driver) => offersByDriverId.has(driver.id)).map((driver) => ({
-        userId: driver.userId,
-        type: "BOOKING_SUBMITTED" as const,
-        title: "New ChaufX Booking Request",
-        body:
-          booking.requestType === "NOW"
-            ? `${booking.pickupLocation} to ${booking.destinationLocation} · starting soon`
-            : `${booking.pickupLocation} to ${booking.destinationLocation} · ${booking.scheduledStartAt.toLocaleString()}`,
-        channel: "PUSH" as const,
-        meta: {
-          bookingId: booking.id,
-          dispatchId: offersByDriverId.get(driver.id)!.id,
-          expiresAt: offersByDriverId.get(driver.id)!.expiresAt?.toISOString() ?? expiresAt.toISOString(),
-          distanceKm: driver.distanceKm,
-          requestType: booking.requestType
-        },
-        dedupeKey: `booking-dispatch:${booking.id}:${driver.id}`
-      }))
-    );
-
-    console.info("booking_dispatch_created", JSON.stringify({ bookingId: booking.id, offers: pendingOffers.length, expiresAt: expiresAt.toISOString() }));
-  }
-
-  await notifyUser({
-    userId: booking.customer.userId,
-    type: "BOOKING_SUBMITTED",
-    title: drivers.length ? "Driver matching started" : "Payment recorded",
-    body: drivers.length
-      ? booking.requestType === "NOW"
-        ? "Payment received. We are now routing your ChaufX now request to the nearest eligible drivers."
-        : "Payment received. We are now routing your scheduled drive to the nearest eligible drivers."
-      : "Payment received. We could not find an eligible driver yet, but we will keep checking nearby availability.",
-    channel: "IN_APP",
-    meta: {
-      bookingId: booking.id,
-      notifiedDrivers: drivers.length,
-      requestType: booking.requestType
-    }
-  });
-
-  return { booking, notifiedDrivers: drivers.length, skipped: false as const };
-}
-
-/**
- * Retries paid requests that were created before any eligible driver was online.
- * The booking-level dispatcher prevents requests already offered to a driver from
- * being sent again.
- */
-export async function dispatchOutstandingPaidBookings(limit: number = 25) {
-  await expireTimedOutDispatches();
-  const bookings = await prisma.booking.findMany({
-    where: {
-      status: {
-        in: [BookingStatus.AWAITING_PAYMENT, BookingStatus.PENDING]
-      },
-      assignedDriverId: null,
-      activationWindowEndAt: {
-        gt: new Date()
-      },
-      payment: {
-        is: {
-          status: { in: [PaymentStatus.AUTHORIZED, PaymentStatus.CAPTURED, PaymentStatus.RECORDED] }
-        }
-      },
-      dispatches: {
-        none: {
-          status: {
-            in: [BookingDispatchStatus.PENDING, BookingDispatchStatus.ACCEPTED]
-          }
-        }
-      }
-    },
-    select: {
-      id: true
-    },
-    orderBy: {
-      scheduledStartAt: "asc"
-    },
-    take: limit
-  });
-
-  const results = [];
-  for (const booking of bookings) {
-    results.push(await dispatchBookingToEligibleDrivers(booking.id));
-  }
-
-  return results;
+  const count = await broadcastBooking(bookingId);
+  if (count !== null) booking.status = BookingStatus.PENDING;
+  return { booking, notifiedDrivers: count ?? 0, skipped: !count };
 }
 
 export async function ensureCustomerCanCancel(bookingId: string, customerId: string) {

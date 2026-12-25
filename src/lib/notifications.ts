@@ -24,6 +24,7 @@ type ExpoTicket = {
 async function sendExpoPush(messages: Array<Record<string, unknown>>) {
   const response = await fetch("https://exp.host/--/api/v2/push/send", {
     method: "POST",
+    signal: AbortSignal.timeout(10000),
     headers: {
       "Content-Type": "application/json",
       Accept: "application/json"
@@ -48,9 +49,39 @@ async function deliverPushNotification(notificationId: string) {
     return;
   }
 
+  const dataPayload =
+    notification.meta && typeof notification.meta === "object" && !Array.isArray(notification.meta)
+      ? notification.meta
+      : {};
+
+  const expiresAt = typeof (dataPayload as Record<string, unknown>).expiresAt === "string"
+    ? new Date((dataPayload as Record<string, string>).expiresAt).getTime()
+    : null;
+  const ttl = expiresAt && Number.isFinite(expiresAt) ? Math.max(0, Math.floor((expiresAt - Date.now()) / 1000)) : undefined;
+  const bookingRequest = notification.type === "BOOKING_SUBMITTED" && Boolean((dataPayload as Record<string, unknown>).dispatchId);
+  if (bookingRequest) {
+    const live = await prisma.bookingDispatch.findFirst({
+      where: {
+        id: String(dataPayload.dispatchId), status: "PENDING", expiresAt: { gt: new Date() },
+        driver: { userId: notification.userId, approvedAt: { not: null }, user: { status: "ACTIVE", role: "DRIVER" } },
+        booking: {
+          id: String(dataPayload.bookingId), assignedDriverId: null, status: "PENDING",
+          payment: { is: { status: { in: ["AUTHORIZED", "CAPTURED", "RECORDED"] } } },
+          OR: [{ requestType: "NOW" }, { requestType: "LATER", scheduledStartAt: { gt: new Date() } }]
+        }
+      },
+      select: { id: true }
+    });
+    if (!live || ttl === 0) {
+      await prisma.notification.update({ where: { id: notificationId }, data: { status: "READ", readAt: new Date() } });
+      return;
+    }
+  }
+
   const devices = await prisma.pushDevice.findMany({
     where: {
       userId: notification.userId,
+      ...(bookingRequest ? { appVariant: "driver" } : {}),
       disabledAt: null
     },
     orderBy: {
@@ -63,16 +94,6 @@ async function deliverPushNotification(notificationId: string) {
     return;
   }
 
-  const dataPayload =
-    notification.meta && typeof notification.meta === "object" && !Array.isArray(notification.meta)
-      ? notification.meta
-      : {};
-
-  const expiresAt = typeof (dataPayload as Record<string, unknown>).expiresAt === "string"
-    ? new Date((dataPayload as Record<string, string>).expiresAt).getTime()
-    : null;
-  const ttl = expiresAt && Number.isFinite(expiresAt) ? Math.max(0, Math.floor((expiresAt - Date.now()) / 1000)) : undefined;
-  const bookingRequest = notification.type === "BOOKING_SUBMITTED" && Boolean((dataPayload as Record<string, unknown>).dispatchId);
   const tickets = await sendExpoPush(
     devices.map((device) => ({
       to: device.expoPushToken,
@@ -82,7 +103,7 @@ async function deliverPushNotification(notificationId: string) {
       priority: "high",
       channelId: bookingRequest ? "booking-requests" : "default",
       categoryId: bookingRequest ? "BOOKING_REQUEST" : undefined,
-      ttl,
+      ttl: ttl === undefined ? undefined : Math.min(ttl, 28 * 86400),
       data: {
         notificationId: notification.id,
         type: notification.type,
@@ -167,11 +188,30 @@ export async function notifyUsers(params: NotifyUserParams[]) {
   return notifications;
 }
 
+let offerCursor: string | undefined;
 export async function retryPendingPushNotifications(limit = 50) {
+  // A driver may install or enable push long after the five-minute retry
+  // window. Skip tokenless accounts so they cannot block registered phones.
+  const offers = await prisma.notification.findMany({
+    where: {
+      channel: "PUSH", status: "PENDING", dedupeKey: { startsWith: "booking-offer:" },
+      user: { pushDevices: { some: { appVariant: "driver", disabledAt: null } } },
+      id: offerCursor ? { gt: offerCursor } : undefined
+    },
+    orderBy: { id: "asc" }, take: limit, select: { id: true }
+  });
+  offerCursor = offers.length === limit ? offers.at(-1)?.id : undefined;
+  for (let i = 0; i < offers.length; i += 8) {
+    await Promise.all(offers.slice(i, i + 8).map(({ id }) =>
+      deliverPushNotification(id).catch(error => console.error("offer_push_retry_failed", id, error))
+    ));
+  }
+
   const pending = await prisma.notification.findMany({
     where: {
       channel: NotificationChannel.PUSH,
       status: NotificationStatus.PENDING,
+      OR: [{ dedupeKey: null }, { dedupeKey: { not: { startsWith: "booking-offer:" } } }],
       createdAt: { gte: new Date(Date.now() - 5 * 60_000) }
     },
     orderBy: { createdAt: "asc" },
