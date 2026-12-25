@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { audienceEmail } from "./audience-email.js";
 import type { Payment } from "@prisma/client";
 import { assertPaymentWindowOpen, bookingPaymentWindowMs, paymentDeadlineForBooking } from "../payments/booking-payment-window.js";
@@ -1611,35 +1612,73 @@ export const assistedBookingSchema = z.object({
   sendPaymentInstructions: z.boolean().default(true)
 });
 
+const guestDomain = "@guest.chaufx.invalid";
+const manualCustomerSelect = {
+  id: true, fullName: true, email: true, phone: true, membershipTier: true, membershipStatus: true,
+  customerProfile: { select: {
+    id: true, vehicles: { orderBy: [{ isPrimary: "desc" }, { updatedAt: "desc" }] },
+    bookings: {
+      where: { guestBooking: { is: { claimedAt: null } } },
+      orderBy: { createdAt: "desc" }, take: 1,
+      select: { guestBooking: { select: { fullName: true, email: true, phone: true } } }
+    }
+  } }
+} satisfies Prisma.UserSelect;
+
+function manualCustomer(user: Prisma.UserGetPayload<{ select: typeof manualCustomerSelect }>) {
+  if (!user.customerProfile) return null;
+  const { bookings, ...customerProfile } = user.customerProfile;
+  const isGuest = user.email.toLowerCase().endsWith(guestDomain);
+  const contact = isGuest ? bookings[0]?.guestBooking : null;
+  if (isGuest && !contact) return null;
+  return { ...user, ...contact, customerProfile, isGuest };
+}
+
+async function requireManualCustomer(id: string) {
+  const user = await prisma.user.findFirst({
+    where: { id, role: UserRole.CUSTOMER, status: AccountStatus.ACTIVE }, select: manualCustomerSelect
+  });
+  const customer = user && manualCustomer(user);
+  if (!customer) throw new AppError("Customer unavailable. Search again.", 404, "CUSTOMER_NOT_FOUND");
+  return customer;
+}
+
+async function searchManualCustomers(query: string) {
+  const term = { contains: query.replace(/[\\%_]/g, ch => "\\" + ch), mode: "insensitive" as const };
+  const fields = [{ fullName: term }, { email: term }, { phone: term }];
+  const placeholder = { endsWith: guestDomain, mode: "insensitive" as const };
+  const users = await prisma.user.findMany({
+    where: {
+      role: UserRole.CUSTOMER, status: AccountStatus.ACTIVE, customerProfile: { isNot: null },
+      OR: [
+        { NOT: { email: placeholder }, OR: fields },
+        { email: placeholder, customerProfile: { bookings: { some: {
+          guestBooking: { is: { claimedAt: null, OR: fields } }
+        } } } }
+      ]
+    },
+    select: manualCustomerSelect, orderBy: [{ fullName: "asc" }, { id: "asc" }], take: 50
+  });
+  return users.map(manualCustomer).filter(c => c !== null)
+    .sort((a, b) => Number(a.isGuest) - Number(b.isGuest));
+}
+
 adminRoutes.get(
   "/admin/assisted-bookings/customers",
   asyncHandler(async (request, response) => {
-    const query = z.object({ query: z.string().trim().max(120).optional() }).parse(request.query);
-    const where = query.query
-      ? {
-          role: UserRole.CUSTOMER,
-          OR: [
-            { fullName: { contains: query.query, mode: "insensitive" as const } },
-            { email: { contains: query.query, mode: "insensitive" as const } },
-            { phone: { contains: query.query, mode: "insensitive" as const } }
-          ]
-        }
-      : { role: UserRole.CUSTOMER };
-    const customers = await prisma.user.findMany({
-      where,
-      select: {
-        id: true,
-        fullName: true,
-        email: true,
-        phone: true,
-        membershipTier: true,
-        membershipStatus: true,
-        customerProfile: { select: { id: true, vehicles: { orderBy: [{ isPrimary: "desc" }, { updatedAt: "desc" }] } } }
-      },
-      orderBy: { fullName: "asc" },
-      take: 50
-    });
-    response.json(customers);
+    disableResponseCache(response);
+    const query = z.string().trim().max(254).optional().parse(request.query.query);
+    response.json(await searchManualCustomers(query ?? ""));
+  })
+);
+
+// Keep customer contact details out of URL access logs.
+adminRoutes.post(
+  "/admin/assisted-bookings/customers/search",
+  asyncHandler(async (request, response) => {
+    disableResponseCache(response);
+    const { query } = z.object({ query: z.string().trim().min(1).max(254) }).parse(request.body);
+    response.json(await searchManualCustomers(query));
   })
 );
 
@@ -1686,15 +1725,12 @@ adminRoutes.post(
   "/admin/assisted-bookings/estimate",
   asyncHandler(async (request, response) => {
     const input = assistedBookingSchema.parse({ ...request.body, sendPaymentInstructions: false });
-    const customer = await prisma.user.findFirst({
-      where: { id: input.customerUserId, role: UserRole.CUSTOMER },
-      select: { customerProfile: { select: { id: true } } }
-    });
-    if (!customer?.customerProfile) throw new AppError("Customer not found.", 404, "CUSTOMER_NOT_FOUND");
+    const customer = await requireManualCustomer(input.customerUserId);
     const pricing = await resolveBookingPricing({
       zoneCode: input.zoneCode,
       expectedDurationMinutes: input.expectedDurationMinutes,
       customerUserId: input.customerUserId,
+      guestPromotionEmail: customer.isGuest ? customer.email : undefined,
       pickupLocation: input.pickupLocation,
       destinationLocation: input.destinationLocation,
       pickupLat: input.pickupLat,
@@ -1718,11 +1754,7 @@ adminRoutes.post(
         "INVALID_BOOKING_START_TIME"
       );
     }
-    const customer = await prisma.user.findFirst({
-      where: { id: input.customerUserId, role: UserRole.CUSTOMER },
-      include: { customerProfile: { include: { vehicles: true } } }
-    });
-    if (!customer?.customerProfile) throw new AppError("Customer not found.", 404, "CUSTOMER_NOT_FOUND");
+    const customer = await requireManualCustomer(input.customerUserId);
     if (input.vehicleId && !customer.customerProfile.vehicles.some((vehicle) => vehicle.id === input.vehicleId)) {
       throw new AppError("The selected vehicle does not belong to this customer.", 422, "INVALID_CUSTOMER_VEHICLE");
     }
@@ -1752,6 +1784,7 @@ adminRoutes.post(
     const booking = existing ?? await createBookingRecord({
       customerId: customer.customerProfile.id,
       customerUserId: customer.id,
+      guestPromotionEmail: customer.isGuest ? customer.email : undefined,
       vehicleId: input.vehicleId,
       requestType: input.requestType,
       pickupLocation: input.pickupLocation,
@@ -1791,7 +1824,20 @@ adminRoutes.post(
     });
     const updatedBooking = await prisma.booking.update({
       where: { id: booking.id },
-      data: { status: BookingStatus.AWAITING_PAYMENT, adminAssistedAt: booking.adminAssistedAt ?? new Date(), adminAssistedByUserId: booking.adminAssistedByUserId ?? request.auth!.userId }
+      data: {
+        status: BookingStatus.AWAITING_PAYMENT,
+        adminAssistedAt: booking.adminAssistedAt ?? new Date(),
+        adminAssistedByUserId: booking.adminAssistedByUserId ?? request.auth!.userId,
+        // Preserve guest contact for assignment and cancellation emails without
+        // granting access through the link from an earlier booking.
+        guestBooking: customer.isGuest ? { upsert: {
+          create: {
+            fullName: customer.fullName, email: customer.email, phone: customer.phone!,
+            accessTokenHash: randomBytes(32).toString("hex"), accessTokenExpiresAt: new Date(0)
+          },
+          update: {}
+        } } : undefined
+      }
     });
     await createAuditLog({
       actorId: request.auth!.userId,
