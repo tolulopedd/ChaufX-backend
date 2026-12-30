@@ -11,6 +11,11 @@ describe("manual capture payment states", () => {
     expect(isPaymentAuthorizedForDispatch(PaymentStatus.CAPTURED)).toBe(true);
   });
 
+  it.each([PaymentStatus.REFUNDED, PaymentStatus.PARTIALLY_REFUNDED])("blocks dispatch and trip activity after %s", status => {
+    expect(isPaymentAuthorizedForDispatch(status)).toBe(false);
+    expect(isPaymentCaptured(status)).toBe(false);
+  });
+
   it("allows trip activity only after a successful capture", () => {
     expect(isPaymentCaptured(PaymentStatus.AUTHORIZED)).toBe(false);
     expect(isPaymentCaptured(PaymentStatus.AUTHORIZATION_RELEASED)).toBe(false);

@@ -1,3 +1,4 @@
+import { servesPickup } from "../modules/bookings/offer-region.js";
 import { NotificationChannel, NotificationStatus, NotificationType, Prisma } from "@prisma/client";
 import { prisma } from "./prisma.js";
 
@@ -65,14 +66,17 @@ async function deliverPushNotification(notificationId: string) {
         id: String(dataPayload.dispatchId), status: "PENDING", expiresAt: { gt: new Date() },
         driver: { userId: notification.userId, approvedAt: { not: null }, user: { status: "ACTIVE", role: "DRIVER" } },
         booking: {
-          id: String(dataPayload.bookingId), assignedDriverId: null, status: "PENDING",
+          id: String(dataPayload.bookingId), assignedDriverId: null, status: "PENDING", cancellation: null,
           payment: { is: { status: { in: ["AUTHORIZED", "CAPTURED", "RECORDED"] } } },
           OR: [{ requestType: "NOW" }, { requestType: "LATER", scheduledStartAt: { gt: new Date() } }]
         }
       },
-      select: { id: true }
+      select: {
+        driver: { select: { serviceAreas: true } },
+        booking: { select: { pickupLocation: true, zoneCode: true } }
+      }
     });
-    if (!live || ttl === 0) {
+    if (!live || ttl === 0 || !servesPickup(live.driver.serviceAreas, live.booking)) {
       await prisma.notification.update({ where: { id: notificationId }, data: { status: "READ", readAt: new Date() } });
       return;
     }

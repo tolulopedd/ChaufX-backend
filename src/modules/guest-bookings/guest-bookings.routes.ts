@@ -14,8 +14,7 @@ import { requireAuth, requireRole } from "../../middleware/auth.js";
 import { validateBookingStartTime } from "../bookings/bookings.routes.js";
 import { createBookingRecord, resolveBookingPricing } from "../bookings/booking.service.js";
 import { startBookingCheckout } from "../payments/payments.routes.js";
-import { cancelStripePaymentIntent } from "../payments/payments.routes.js";
-import { releaseFirstRidePromotion } from "../promotions/first-ride-promotion.service.js";
+import { requestCancellation } from "../payments/booking-cancellation.js";
 
 export const guestBookingsRoutes = Router();
 
@@ -27,7 +26,7 @@ const publicGuestBookingLimiter = rateLimit({
   validate: { xForwardedForHeader: false }
 });
 
-const guestBookingSchema = z.object({
+const guestBookingFields = z.object({
   fullName: z.string().trim().min(2).max(120),
   email: z.email().transform((value) => value.trim().toLowerCase()),
   phone: z.string().trim().min(7).max(32),
@@ -36,9 +35,10 @@ const guestBookingSchema = z.object({
   pickupLat: z.coerce.number().min(-90).max(90),
   pickupLng: z.coerce.number().min(-180).max(180),
   destinationLocation: z.string().trim().min(3).max(300),
-  destinationLat: z.coerce.number().min(-90).max(90),
-  destinationLng: z.coerce.number().min(-180).max(180),
+  destinationLat: z.coerce.number().min(-90).max(90).refine(value => value !== 0, "Select a destination or leave it blank."),
+  destinationLng: z.coerce.number().min(-180).max(180).refine(value => value !== 0, "Select a destination or leave it blank."),
   scheduledStartAt: z.coerce.date(),
+  overnight: z.boolean().optional(),
   expectedDurationMinutes: z.coerce.number().int().min(120).max(720),
   vehicleDetails: z.preprocess((value) => typeof value === "string" && !value.trim() ? undefined : value, z.string().trim().min(2).max(300).optional()),
   specialNotes: z.preprocess((value) => typeof value === "string" && !value.trim() ? undefined : value, z.string().trim().max(1000).optional()),
@@ -53,7 +53,10 @@ const guestBookingSchema = z.object({
   }).optional()
 });
 
-const guestBookingEstimateSchema = guestBookingSchema.pick({
+// An estimate can be requested before contact details are entered. Once the
+// guest supplies an email, the same endpoint confirms whether that email has
+// already used the first-ride offer.
+const estimateFields = guestBookingFields.pick({
   requestType: true,
   pickupLocation: true,
   pickupLat: true,
@@ -67,6 +70,22 @@ const guestBookingEstimateSchema = guestBookingSchema.pick({
 }).extend({
   email: z.email().transform((value) => value.trim().toLowerCase()).optional()
 });
+
+// Treat an empty destination like a customer booking, including when older
+// clients send zero or stale coordinates after clearing the address.
+function normalizeGuestDestination(value: unknown) {
+  if (!value || typeof value !== "object") return value;
+  const input = value as Record<string, unknown>;
+  const label = input.destinationLocation;
+  if (label == null || (typeof label === "string" && !label.trim())) {
+    return { ...input, destinationLocation: "Destination to be confirmed",
+      destinationLat: input.pickupLat, destinationLng: input.pickupLng };
+  }
+  return value;
+}
+
+export const guestBookingSchema = z.preprocess(normalizeGuestDestination, guestBookingFields);
+export const guestBookingEstimateSchema = z.preprocess(normalizeGuestDestination, estimateFields);
 
 function requireGuestBookingEnabled() {
   if (!env.ENABLE_GUEST_BOOKING) {
@@ -93,7 +112,7 @@ async function getGuestBookingByToken(token: string) {
   const guestBooking = await prisma.guestBooking.findUnique({
     where: { accessTokenHash: tokenHash(token) },
     include: {
-      booking: { include: { payment: true, assignedDriver: { include: { user: { select: { fullName: true } } } } } }
+      booking: { include: { cancellation: true, payment: true, assignedDriver: { include: { user: { select: { fullName: true } } } } } }
     }
   });
   if (!guestBooking || guestBooking.accessTokenExpiresAt <= new Date()) {
@@ -122,6 +141,9 @@ function guestBookingResponse(guestBooking: Awaited<ReturnType<typeof getGuestBo
       promotionDiscountAmount: booking.promotionDiscountAmount,
       currency: booking.payment?.currency ?? "CAD",
       status: booking.status,
+      cancellationState: booking.cancellation?.state,
+      refundCents: booking.cancellation?.refundCents,
+      feeCents: booking.cancellation?.feeCents,
       paymentStatus: booking.payment?.status ?? PaymentStatus.PENDING,
       // Stable opaque ID for the Lead event, shared by the browser Pixel and
       // any future server-side CAPI send so Meta dedupes on one ID. It is
@@ -144,11 +166,11 @@ guestBookingsRoutes.post(
     if (!validateBookingStartTime(input.requestType, input.scheduledStartAt)) {
       throw new AppError(input.requestType === "NOW" ? "Book Now requests must start in the future." : "Schedule Later requests must start at least one hour from now.", 400, "INVALID_BOOKING_START_TIME");
     }
-    // Guests are intentionally quoted the standard (non-member) rate. Membership
-    // pricing remains available after an existing customer signs in.
     const pricing = await resolveBookingPricing({
       ...input,
       customerUserId: undefined,
+      // Null requests a provisional new-guest quote. The submitted email is
+      // always rechecked when the booking is created.
       guestPromotionEmail: input.email ?? null
     });
     if (!pricing.pricingAvailable) throw new AppError(pricing.pricingUnavailableMessage ?? "Pricing is unavailable for this pickup location.", 409, "PRICING_UNAVAILABLE");
@@ -204,6 +226,7 @@ guestBookingsRoutes.post(
       destinationLat: input.destinationLat,
       destinationLng: input.destinationLng,
       scheduledStartAt: input.scheduledStartAt,
+      overnight: input.overnight,
       expectedDurationMinutes: input.expectedDurationMinutes,
       vehicleDetails: input.vehicleDetails,
       specialNotes: input.specialNotes,
@@ -306,23 +329,7 @@ guestBookingsRoutes.post(
   asyncHandler(async (request, response) => {
     requireGuestBookingEnabled();
     const guestBooking = await getGuestBookingByToken(paramValue(request.params.accessToken));
-    const booking = guestBooking.booking;
-    if ((booking.status !== BookingStatus.AWAITING_PAYMENT && booking.status !== BookingStatus.PENDING) || booking.assignedDriverId) {
-      throw new AppError("This booking can no longer be cancelled online. Please contact ChaufX support.", 409, "BOOKING_CANCELLATION_LOCKED");
-    }
-    if (booking.payment?.status === PaymentStatus.AUTHORIZED && booking.payment.stripePaymentIntentId) {
-      await cancelStripePaymentIntent(booking.payment.stripePaymentIntentId, `chaufx-guest-cancel-${booking.payment.id}`);
-    }
-    await prisma.$transaction(async (tx) => {
-      const current = await tx.booking.findUniqueOrThrow({ where: { id: booking.id }, include: { payment: true } });
-      if (current.status === BookingStatus.CANCELLED) return;
-      await tx.booking.update({ where: { id: current.id }, data: { status: BookingStatus.CANCELLED, cancelledAt: new Date() } });
-      if (current.payment && current.payment.status !== PaymentStatus.CAPTURED) {
-        await tx.payment.update({ where: { id: current.payment.id }, data: { status: current.payment.status === PaymentStatus.AUTHORIZED ? PaymentStatus.AUTHORIZATION_RELEASED : PaymentStatus.FAILED, authorizationReleasedAt: new Date(), notes: "Guest booking cancelled by secure access link." } });
-      }
-      await releaseFirstRidePromotion(tx, current.id);
-    });
-    response.json({ cancelled: true });
+    response.json(await requestCancellation(guestBooking.booking.id, "CUSTOMER", undefined, request.body));
   })
 );
 

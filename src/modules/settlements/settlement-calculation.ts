@@ -9,6 +9,7 @@ type SettlementExtension = {
 };
 
 type SettlementBooking = {
+  status?: string;
   fareEstimate: number;
   payment?: SettlementPayment;
   tripExtensions?: SettlementExtension[];
@@ -22,6 +23,10 @@ export function calculateBookingSettlement(
   booking: SettlementBooking,
   platformSharePercent: number
 ) {
+  // Cancellation fees are excluded entirely from driver settlements.
+  if (booking.status === "CANCELLED") {
+    return { baseAmount: 0, extensionAmount: 0, extensionCount: 0, grossAmount: 0, platformShareAmount: 0, driverShareAmount: 0 };
+  }
   const baseAmount = money(
     Number(booking.payment?.capturedAmount ?? booking.payment?.amount ?? booking.fareEstimate ?? 0)
   );

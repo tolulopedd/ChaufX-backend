@@ -5,6 +5,7 @@ import { cancelExpiredUnpaidAssistedBookings } from "../src/modules/admin/admin.
 import { startBookingCheckout } from "../src/modules/payments/payments.routes.js";
 
 const db = vi.hoisted(() => ({
+  bookingCancellation: { findUnique: vi.fn().mockResolvedValue(null) },
   booking: { findMany: vi.fn(), findUnique: vi.fn(), update: vi.fn() },
   payment: { update: vi.fn(), upsert: vi.fn() },
   bookingDispatch: { updateMany: vi.fn() },

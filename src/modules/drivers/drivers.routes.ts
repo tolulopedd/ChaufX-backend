@@ -1,3 +1,4 @@
+import { servesPickup } from "../bookings/offer-region.js";
 import { openOfferFilter, offerPreview } from "../bookings/booking-dispatch.js";
 import { PaymentStatus, type Prisma } from "@prisma/client";
 import { Router } from "express";
@@ -464,6 +465,6 @@ driversRoutes.get(
       take: 25
     });
 
-    response.json(bookings.map(offerPreview));
+    response.json(bookings.filter(b => servesPickup(driver.serviceAreas, b)).map(offerPreview));
   })
 );

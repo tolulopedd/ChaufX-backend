@@ -1,3 +1,5 @@
+import { matchingStartedAt, offerRadiusKm } from "./offer-distance.js";
+import { pickupProvince, servesPickup } from "./offer-region.js";
 import { openOfferFilter, offerPreview } from "./booking-dispatch.js";
 import { buildActivationWindow } from "../../lib/app-config.js";
 import { BookingDispatchStatus, BookingStatus, PaymentStatus, type Prisma } from "@prisma/client";
@@ -12,7 +14,6 @@ import {
   dispatchBookingToEligibleDrivers,
   expireTimedOutDispatches,
   driverHasOverlap,
-  ensureCustomerCanCancel,
   findApprovedDriverEmailRecipients,
   findEligibleDrivers,
   findMatchingAwaitingPaymentBooking,
@@ -21,10 +22,10 @@ import {
 import { createAuditLog } from "../../lib/audit.js";
 import { notifyUser, notifyUsers } from "../../lib/notifications.js";
 import { isEligibleCustomerAge } from "../../lib/customer-age.js";
-import { cancelStripePaymentIntent, captureStripePaymentIntent, expireStripeCheckoutSession } from "../payments/payments.routes.js";
+import { captureStripePaymentIntent } from "../payments/payments.routes.js";
 import { isPaymentAuthorizedForDispatch, isPaymentCaptured } from "../payments/payment-status.js";
 import { env } from "../../config/env.js";
-import { releaseFirstRidePromotion } from "../promotions/first-ride-promotion.service.js";
+import { requestCancellation, reserveAcceptance } from "../payments/booking-cancellation.js";
 import { sendTransactionalEmail } from "../../lib/email.js";
 
 function emptyToUndefined(value: unknown) {
@@ -46,6 +47,7 @@ export const createBookingSchema = z.object({
   destinationLat: z.preprocess(emptyToUndefined, z.coerce.number().min(-90).max(90).optional()),
   destinationLng: z.preprocess(emptyToUndefined, z.coerce.number().min(-180).max(180).optional()),
   scheduledStartAt: z.coerce.date(),
+  overnight: z.boolean().optional(),
   expectedDurationMinutes: z.coerce.number().int().min(60),
   specialNotes: z.string().optional(),
   vehicleDetails: z.string().optional(),
@@ -539,6 +541,7 @@ bookingsRoutes.get(
               user: true
             }
           },
+          cancellation: { select: { state: true, refundCents: true, currency: true, feeCents: true } },
           payment: true,
           rating: true,
           trip: true,
@@ -588,7 +591,7 @@ bookingsRoutes.get(
         }
       });
 
-      response.json(bookings.map(toDriverBookingResponse));
+      response.json(bookings.filter(b => b.assignedDriverId === driver.id || servesPickup(driver.serviceAreas, b)).map(toDriverBookingResponse));
       return;
     }
 
@@ -625,7 +628,7 @@ bookingsRoutes.get(
         where: { id: bookingId, OR: [{ assignedDriverId: driver.id }, openOfferFilter(driver.id)] },
         include: driverBookingInclude(driver.id)
       });
-      if (!offer) throw new AppError("Trip unavailable", 404, "BOOKING_UNAVAILABLE");
+      if (!offer || (offer.assignedDriverId !== driver.id && !servesPickup(driver.serviceAreas, offer))) throw new AppError("Trip unavailable", 404, "BOOKING_UNAVAILABLE");
       response.json(toDriverBookingResponse(offer));
       return;
     }
@@ -672,7 +675,7 @@ bookingsRoutes.post(
       throw new AppError("This booking is still awaiting customer payment", 409, "PAYMENT_REQUIRED");
     }
 
-    if (booking.status !== BookingStatus.PENDING || booking.assignedDriverId ||
+    if (!servesPickup(driver.serviceAreas, booking) || booking.status !== BookingStatus.PENDING || booking.assignedDriverId ||
         (booking.requestType === "LATER" && booking.scheduledStartAt <= new Date())) {
       throw new AppError("This booking is no longer available", 409, "BOOKING_UNAVAILABLE");
     }
@@ -705,8 +708,10 @@ bookingsRoutes.post(
     // Stripe calls can take several seconds. Complete the idempotent capture
     // before opening the database transaction so a remote request never holds
     // the booking row lock or exhausts Prisma's transaction timeout.
+    let lease: Date;
     let capturedIntent;
     try {
+      lease = await reserveAcceptance(booking.id);
       capturedIntent = await captureAuthorizedBookingPayment(booking.payment);
     } catch (error) {
       await prisma.bookingDispatch.updateMany({
@@ -722,7 +727,8 @@ bookingsRoutes.post(
         where: { id: booking.id },
         include: { payment: true }
       });
-      if (current.status !== BookingStatus.PENDING || current.assignedDriverId) {
+      if (current.acceptanceLeaseUntil?.getTime() !== lease.getTime() || current.status !== BookingStatus.PENDING || current.assignedDriverId ||
+          await tx.bookingCancellation.findUnique({ where: { bookingId: booking.id } })) {
         throw new AppError("This booking is no longer available", 409, "BOOKING_UNAVAILABLE");
       }
       const activeOffer = await tx.bookingDispatch.findFirst({
@@ -763,6 +769,7 @@ bookingsRoutes.post(
         data: {
           assignedDriverId: driver.id,
           status: BookingStatus.ACCEPTED,
+          acceptanceLeaseUntil: null,
           acceptedAt: new Date(),
           trip: {
             upsert: {
@@ -911,112 +918,7 @@ bookingsRoutes.post(
       where: { userId: request.auth!.userId }
     });
 
-    await ensureCustomerCanCancel(bookingId, customer.id);
-
-    const currentBooking = await prisma.booking.findUniqueOrThrow({
-      where: { id: bookingId },
-      include: {
-        trip: true,
-        payment: true
-      }
-    });
-
-    if (currentBooking.payment?.status === PaymentStatus.PENDING && currentBooking.payment.providerReference) {
-      await expireStripeCheckoutSession(currentBooking.payment.providerReference);
-    }
-
-    const releasedIntent =
-      currentBooking.payment?.status === PaymentStatus.AUTHORIZED && currentBooking.payment.stripePaymentIntentId
-        ? await cancelStripePaymentIntent(
-            currentBooking.payment.stripePaymentIntentId,
-            `chaufx-booking-release-${currentBooking.payment.id}`
-          )
-        : null;
-
-    const booking = await prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT id FROM "Booking" WHERE id = ${bookingId} FOR UPDATE`;
-      const locked = await tx.booking.findUniqueOrThrow({ where: { id: bookingId }, include: { payment: true, trip: true } });
-      if (
-        (locked.status !== BookingStatus.AWAITING_PAYMENT && locked.status !== BookingStatus.PENDING) ||
-        locked.assignedDriverId ||
-        isPaymentCaptured(locked.payment?.status)
-      ) {
-        throw new AppError(
-          "This booking can no longer be cancelled in the app. Contact support if you need assistance.",
-          409,
-          "BOOKING_CANCELLATION_LOCKED"
-        );
-      }
-      if (locked.payment?.status === PaymentStatus.AUTHORIZED && locked.payment.stripePaymentIntentId) {
-        if (!releasedIntent || releasedIntent.id !== locked.payment.stripePaymentIntentId) {
-          throw new AppError("The payment authorization changed while cancellation was processing.", 409, "PAYMENT_STATE_CHANGED");
-        }
-        if (releasedIntent.status === "succeeded") {
-          throw new AppError("This booking was accepted while the cancellation was processing.", 409, "BOOKING_ALREADY_ACCEPTED");
-        }
-        await tx.payment.update({
-          where: { id: locked.payment.id },
-          data: {
-            status: PaymentStatus.AUTHORIZATION_RELEASED,
-            authorizationReleasedAt: new Date(),
-            notes: "Stripe card authorization released after customer cancellation."
-          }
-        });
-      }
-      const cancelledBooking = await tx.booking.update({
-        where: { id: bookingId },
-        data: {
-          status: BookingStatus.CANCELLED,
-          cancelledAt: new Date(),
-          trip: locked.trip
-            ? {
-                update: {
-                  status: "CANCELLED",
-                  liveTrackingEnabled: false,
-                  navigationEnabled: false
-                }
-              }
-            : undefined
-        }
-      });
-
-      await tx.bookingDispatch.updateMany({
-        where: {
-          bookingId,
-          status: BookingDispatchStatus.PENDING
-        },
-        data: {
-          status: BookingDispatchStatus.EXPIRED,
-          respondedAt: new Date()
-        }
-      });
-
-      if (locked.payment?.status === PaymentStatus.PENDING) {
-        await tx.payment.update({
-          where: { bookingId },
-          data: {
-            status: "FAILED",
-            notes: "Payment cancelled by customer."
-          }
-        });
-      }
-
-      await tx.customerOverageCharge.updateMany({
-        where: {
-          appliedToBookingId: bookingId,
-          status: "PENDING"
-        },
-        data: {
-          appliedToBookingId: null
-        }
-      });
-
-      await releaseFirstRidePromotion(tx, bookingId);
-
-      return cancelledBooking;
-    });
-
-    response.json(booking);
+    response.json(await requestCancellation(bookingId, "CUSTOMER", request.auth!.userId, request.body, customer.id));
   })
 );
 
@@ -1026,23 +928,31 @@ bookingsRoutes.post(
   asyncHandler(async (request, response) => {
     const booking = await prisma.booking.findUniqueOrThrow({
       where: { id: paramValue(request.params.bookingId) },
-      include: { payment: true }
+      include: {
+        payment: true, cancellation: true,
+        dispatches: {
+          where: { status: "PENDING", expiresAt: { gt: new Date() }, driver: { approvedAt: { not: null }, user: { status: "ACTIVE", role: "DRIVER" } } },
+          select: {
+            id: true, distanceKm: true, status: true, expiresAt: true,
+            driver: { select: { serviceAreas: true, user: { select: { fullName: true } } } }
+          },
+          orderBy: { distanceKm: { sort: "asc", nulls: "last" } }
+        }
+      }
     });
-    const available = booking.status === BookingStatus.PENDING && !booking.assignedDriverId && isPaymentAuthorizedForDispatch(booking.payment?.status);
-    if (!available) {
-      response.json({ available: false, province: booking.driverEmailAlertProvince, eligibleDriverCount: 0, sentAt: booking.driverEmailAlertSentAt, recipientCount: booking.driverEmailAlertRecipientCount });
+    if (booking.status !== BookingStatus.PENDING || booking.assignedDriverId || booking.cancellation ||
+        !booking.payment || !isPaymentAuthorizedForDispatch(booking.payment.status)) {
+      response.json({ available: false, offers: [], province: booking.driverEmailAlertProvince, eligibleDriverCount: 0, sentAt: booking.driverEmailAlertSentAt, recipientCount: booking.driverEmailAlertRecipientCount });
       return;
     }
-    const recipients = await findApprovedDriverEmailRecipients({
-      zoneCode: booking.zoneCode,
-      pickupLocation: booking.pickupLocation,
-      pickupLat: booking.pickupLat,
-      pickupLng: booking.pickupLng
-    });
+    const offers = booking.dispatches.filter(d => servesPickup(d.driver.serviceAreas, booking));
+    const province = pickupProvince(booking);
     response.json({
-      available: !booking.driverEmailAlertSentAt && Boolean(recipients.province),
-      province: recipients.province,
-      eligibleDriverCount: recipients.drivers.length,
+      available: !booking.driverEmailAlertSentAt && Boolean(province) && offers.length > 0,
+      radiusKm: offerRadiusKm(booking.requestType, matchingStartedAt(booking.payment), new Date()),
+      offers,
+      province,
+      eligibleDriverCount: offers.length,
       sentAt: booking.driverEmailAlertSentAt,
       recipientCount: booking.driverEmailAlertRecipientCount
     });
@@ -1059,7 +969,8 @@ bookingsRoutes.post(
     const booking = await prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM "Booking" WHERE id = ${bookingId} FOR UPDATE`;
       const current = await tx.booking.findUniqueOrThrow({ where: { id: bookingId }, include: { payment: true } });
-      if (current.status !== BookingStatus.PENDING || current.assignedDriverId) {
+      if (current.status !== BookingStatus.PENDING || current.assignedDriverId ||
+          await tx.bookingCancellation.findUnique({ where: { bookingId: current.id } })) {
         throw new AppError("Only an unassigned booking waiting for a driver can notify drivers.", 409, "BOOKING_NOT_AVAILABLE");
       }
       if (!isPaymentAuthorizedForDispatch(current.payment?.status)) {
@@ -1075,18 +986,14 @@ bookingsRoutes.post(
       });
     });
 
-    const recipients = await findApprovedDriverEmailRecipients({
-      zoneCode: booking.zoneCode,
-      pickupLocation: booking.pickupLocation,
-      pickupLat: booking.pickupLat,
-      pickupLng: booking.pickupLng
-    });
+    const recipients = await findApprovedDriverEmailRecipients(booking);
 
-    if (!recipients.province) {
+    if (!recipients.province || !recipients.drivers.length) {
       await prisma.booking.update({
         where: { id: booking.id },
         data: { driverEmailAlertSentAt: null, driverEmailAlertRecipientCount: null }
       });
+      if (recipients.province) throw new AppError("No drivers have an active offer yet.", 409, "NO_ACTIVE_OFFERS");
       throw new AppError("The booking province could not be identified for the driver email alert.", 409, "BOOKING_PROVINCE_UNKNOWN");
     }
 
@@ -1156,12 +1063,14 @@ bookingsRoutes.post(
 
     // Keep Stripe outside the database transaction; the idempotency key makes
     // a retry safe if the booking changes before the row lock is acquired.
+    const lease = await reserveAcceptance(booking.id);
     const capturedIntent = await captureAuthorizedBookingPayment(booking.payment);
 
     const updated = await prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM "Booking" WHERE id = ${booking.id} FOR UPDATE`;
       const current = await tx.booking.findUniqueOrThrow({ where: { id: booking.id }, include: { payment: true } });
-      if (current.status !== BookingStatus.PENDING || current.assignedDriverId) {
+      if (current.acceptanceLeaseUntil?.getTime() !== lease.getTime() || current.status !== BookingStatus.PENDING || current.assignedDriverId ||
+          await tx.bookingCancellation.findUnique({ where: { bookingId: booking.id } })) {
         throw new AppError("This booking is no longer available", 409, "BOOKING_UNAVAILABLE");
       }
       if (!current.payment) {
@@ -1192,6 +1101,7 @@ bookingsRoutes.post(
         data: {
           assignedDriverId: input.driverId,
           status: BookingStatus.ACCEPTED,
+          acceptanceLeaseUntil: null,
           acceptedAt: new Date(),
           trip: {
             upsert: {

@@ -1,3 +1,4 @@
+import { requestCancellation } from "../payments/booking-cancellation.js";
 import { BookingStatus, TripStatus } from "@prisma/client";
 import { Router } from "express";
 import { z } from "zod";
@@ -351,7 +352,7 @@ tripsRoutes.post(
     }
 
     const updated = await prisma.booking.update({
-      where: { id: booking.id },
+      where: { id: booking.id, cancellation: null, status: booking.status },
       data: {
         status: BookingStatus.ENROUTE,
         trip: {
@@ -438,7 +439,7 @@ tripsRoutes.post(
     }
 
     const updated = await prisma.booking.update({
-      where: { id: booking.id },
+      where: { id: booking.id, cancellation: null, status: booking.status },
       data: {
         status: BookingStatus.ACTIVE,
         trip: {
@@ -612,9 +613,13 @@ tripsRoutes.post(
       status: z.enum(["pending", "accepted", "enroute", "active", "completed", "cancelled"])
     });
     const { status } = schema.parse(request.body);
+    if (status === "cancelled") {
+      response.json(await requestCancellation(bookingId, "OPERATOR", request.auth!.userId));
+      return;
+    }
 
     const updated = await prisma.booking.update({
-      where: { id: bookingId },
+      where: { id: bookingId, cancellation: null },
       data: {
         status: status.toUpperCase() as BookingStatus
       }

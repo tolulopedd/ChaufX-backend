@@ -1,12 +1,22 @@
 import { BookingPaymentMethod, BookingStatus, PaymentStatus } from "@prisma/client";
 import { describe, expect, it } from "vitest";
 import {
+  assistedBookingEmail,
   assistedBookingSchema,
   canConfirmAdminAssistedInteracPayment,
   isValidAssistedBookingStartTime
 } from "../src/modules/admin/admin.routes.js";
 
 describe("admin-assisted booking safeguards", () => {
+  it("includes Winnipeg local time in both payment instruction formats", () => {
+    const message = assistedBookingEmail({
+      fullName: "Test", reference: "Test", amount: 55, zoneCode: "Ontario",
+      pickupLocation: "Main Street, Winnipeg, Manitoba R3C 1E1, Canada", destinationLocation: "Destination to be confirmed",
+      scheduledStartAt: new Date("2027-01-02T02:40:00Z"), hours: 2
+    });
+    for (const body of [message.html, message.text]) expect(body).toMatch(/Jan 1, 2027.*8:40/);
+  });
+
   it("requires at least two paid hours", () => {
     const result = assistedBookingSchema.safeParse({
       customerUserId: "00000000-0000-4000-8000-000000000001",

@@ -1,3 +1,5 @@
+import { pickupProvince } from "../bookings/offer-region.js";
+import { requestCancellation, recordTransferRefund } from "../payments/booking-cancellation.js";
 import { randomBytes } from "node:crypto";
 import { audienceEmail } from "./audience-email.js";
 import type { Payment } from "@prisma/client";
@@ -139,10 +141,10 @@ async function cancelUnpaidBooking(
     await tx.$queryRaw`SELECT id FROM "Payment" WHERE "bookingId" = ${bookingId} FOR UPDATE`;
     const booking = await tx.booking.findUnique({
       where: { id: bookingId },
-      include: { payment: true, customer: { include: { user: true } }, guestBooking: true }
+      include: { cancellation: true, payment: true, customer: { include: { user: true } }, guestBooking: true }
     });
     if (
-      !booking ||
+      !booking || booking.cancellation ||
       booking.status !== BookingStatus.AWAITING_PAYMENT ||
       booking.assignedDriverId ||
       (expired && paymentDeadlineForBooking(booking) > new Date()) ||
@@ -232,6 +234,7 @@ async function sweepUnpaidBookings(limit: number) {
     where: {
       status: BookingStatus.AWAITING_PAYMENT,
       assignedDriverId: null,
+      cancellation: null,
       id: lastCheckedId ? { gt: lastCheckedId } : undefined,
       OR: [
         { createdAt: { lte: new Date(now.getTime() - bookingPaymentWindowMs) } },
@@ -265,7 +268,15 @@ function escapeHtml(value: string) {
   return value.replace(/[&<>"']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#039;" })[character] ?? character);
 }
 
-function assistedBookingEmail(input: {
+const pickupTimeZones: Record<string, string> = {
+  Ontario: "America/Toronto", Manitoba: "America/Winnipeg", Alberta: "America/Edmonton",
+  "British Columbia": "America/Vancouver", Saskatchewan: "America/Regina", Quebec: "America/Toronto",
+  "Nova Scotia": "America/Halifax", "Prince Edward Island": "America/Halifax",
+  "New Brunswick": "America/Moncton", "Newfoundland and Labrador": "America/St_Johns"
+};
+
+export function assistedBookingEmail(input: {
+  zoneCode: string;
   fullName: string;
   reference: string;
   amount: number;
@@ -276,7 +287,10 @@ function assistedBookingEmail(input: {
 }) {
   const firstName = escapeHtml(firstNameFromFullName(input.fullName));
   const route = `${escapeHtml(input.pickupLocation)}${input.destinationLocation === "Destination to be confirmed" ? "" : ` to ${escapeHtml(input.destinationLocation)}`}`;
-  const date = input.scheduledStartAt.toLocaleString("en-CA", { dateStyle: "medium", timeStyle: "short" });
+  const date = input.scheduledStartAt.toLocaleString("en-CA", {
+    timeZone: pickupTimeZones[pickupProvince(input) ?? ""] ?? "UTC", timeZoneName: "short",
+    year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit"
+  });
   const amount = `$${input.amount.toFixed(2)} CAD`;
   const text = `Hello ${firstNameFromFullName(input.fullName)},\n\nYour ChaufX booking is awaiting payment. Please pay within 15 minutes or before scheduled pickup, whichever comes first.\n\nBooking reference: ${input.reference}\nTrip: ${input.pickupLocation}${input.destinationLocation === "Destination to be confirmed" ? "" : ` to ${input.destinationLocation}`}\nDate and time: ${date}\nDuration: ${input.hours} hours\nAmount payable: ${amount}\n\nSend an Interac e-Transfer to ${interacRecipientEmail}. Include ${input.reference} in the transfer message. Your booking is activated and routed to drivers only after ChaufX confirms receipt.\n\nChaufX Team`;
   return {
@@ -565,7 +579,7 @@ function getSettlementWeekEnd(weekStart: Date) {
 adminRoutes.get(
   "/admin/dashboard",
   asyncHandler(async (_request, response) => {
-    const [totalUsers, totalDrivers, pendingApplications, activeBookings, activeTrips, revenue] = await Promise.all([
+    const [totalUsers, totalDrivers, pendingApplications, activeBookings, activeTrips, revenue, retainedFees] = await Promise.all([
       prisma.user.count(),
       prisma.driver.count(),
       prisma.driverApplication.count({
@@ -586,17 +600,9 @@ adminRoutes.get(
         where: {
           status: "ACTIVE"
         },
-        include: {
-          customer: {
-            include: {
-              user: true
-            }
-          },
-          assignedDriver: {
-            include: {
-              user: true
-            }
-          }
+        select: {
+          id: true, status: true, pickupLocation: true, destinationLocation: true,
+          assignedDriver: { select: { user: { select: { fullName: true } } } }
         }
       }),
       prisma.payment.aggregate({
@@ -606,6 +612,10 @@ adminRoutes.get(
         where: {
           status: { in: [PaymentStatus.CAPTURED, PaymentStatus.RECORDED] }
         }
+      }),
+      prisma.bookingCancellation.aggregate({
+        where: { state: "SUCCEEDED", booking: { payment: { is: { status: "PARTIALLY_REFUNDED" } } } },
+        _sum: { feeCents: true }
       })
     ]);
 
@@ -615,7 +625,7 @@ adminRoutes.get(
         totalDrivers,
         pendingApplications,
         activeBookings,
-        revenue: revenue._sum.amount ?? 0
+        revenue: (Math.round((revenue._sum.amount ?? 0) * 100) + (retainedFees._sum.feeCents ?? 0)) / 100
       },
       activeTrips
     });
@@ -1605,6 +1615,7 @@ export const assistedBookingSchema = z.object({
   destinationLat: z.coerce.number().min(-90).max(90).optional(),
   destinationLng: z.coerce.number().min(-180).max(180).optional(),
   scheduledStartAt: z.coerce.date(),
+  overnight: z.boolean().optional(),
   expectedDurationMinutes: z.coerce.number().int().min(120).max(720),
   vehicleDetails: z.string().trim().min(2).max(300),
   specialNotes: z.string().trim().max(1000).optional(),
@@ -1773,6 +1784,7 @@ adminRoutes.post(
       destinationLat,
       destinationLng,
       scheduledStartAt: input.scheduledStartAt,
+      overnight: input.overnight,
       expectedDurationMinutes: input.expectedDurationMinutes,
       specialNotes: input.specialNotes,
       vehicleDetails: input.vehicleDetails,
@@ -1794,6 +1806,7 @@ adminRoutes.post(
       destinationLat,
       destinationLng,
       scheduledStartAt: input.scheduledStartAt,
+      overnight: input.overnight,
       expectedDurationMinutes: input.expectedDurationMinutes,
       specialNotes: input.specialNotes,
       vehicleDetails: input.vehicleDetails,
@@ -1860,6 +1873,7 @@ adminRoutes.post(
         await sendTransactionalEmail({
           to: customer.email,
           ...assistedBookingEmail({
+            zoneCode: booking.zoneCode,
             fullName: customer.fullName,
             reference,
             amount: payment.amount,
@@ -1917,7 +1931,7 @@ adminRoutes.post(
     }
     const admin = await prisma.user.findUniqueOrThrow({ where: { id: request.auth!.userId }, select: { fullName: true } });
     const changed = await prisma.payment.updateMany({
-      where: { id: payment.id, method: BookingPaymentMethod.INTERAC, status: PaymentStatus.PENDING },
+      where: { id: payment.id, booking: { cancellation: null }, method: BookingPaymentMethod.INTERAC, status: PaymentStatus.PENDING },
       data: {
         status: PaymentStatus.RECORDED,
         providerReference: paymentReference,
@@ -1962,36 +1976,48 @@ adminRoutes.post(
   })
 );
 
+adminRoutes.post(
+  "/admin/bookings/:bookingId/transfer-refund",
+  asyncHandler(async (request, response) => {
+    response.json(await recordTransferRefund(paramValue(request.params.bookingId), request.auth!.userId, request.body));
+  })
+);
+
 adminRoutes.get(
   "/admin/bookings",
-  asyncHandler(async (_request, response) => {
+  asyncHandler(async (request, response) => {
+    response.set("Cache-Control", "no-store");
+    if (request.query.view === "summary") {
+      response.json(await prisma.booking.findMany({
+        select: {
+          status: true, assignedDriverId: true, automaticResolution: true,
+          payment: { select: {
+            method: true, status: true, amount: true, capturedAmount: true,
+            authorizedAmount: true, currency: true, interacTransferConfirmedAt: true
+          } },
+          cancellation: { select: {
+            state: true, feeCents: true, refundCents: true, attempts: true, refundId: true
+          } }
+        }
+      }));
+      return;
+    }
+    const contact = { select: { fullName: true, email: true, phone: true } };
+    const driverName = { select: { user: { select: { fullName: true } } } };
     const bookings = await prisma.booking.findMany({
       include: {
-        customer: {
-          include: {
-            user: true
-          }
-        },
-        assignedDriver: {
-          include: {
-            user: true
-          }
-        },
+        customer: { select: { user: contact } },
+        assignedDriver: driverName,
         dispatches: {
-          include: {
-            driver: {
-              include: {
-                user: true
-              }
-            }
-          },
+          include: { driver: driverName },
           orderBy: {
             distanceKm: "asc"
           }
         },
         trip: true,
         payment: true,
-        guestBooking: true
+        cancellation: true,
+        guestBooking: contact
       },
       orderBy: {
         scheduledStartAt: "desc"
@@ -2010,6 +2036,10 @@ adminRoutes.post(
       status: z.nativeEnum(BookingStatus)
     });
     const { status } = schema.parse(request.body);
+    if (status === "CANCELLED") {
+      response.json(await requestCancellation(bookingId, "OPERATOR", request.auth!.userId));
+      return;
+    }
 
     const booking = await prisma.booking.findUnique({
       where: { id: bookingId },
@@ -2031,14 +2061,11 @@ adminRoutes.post(
       BookingStatus.COMPLETED
     ];
     const requiresAssignedDriver = operationalStatuses.includes(status);
-    const isCancelled = status === BookingStatus.CANCELLED;
     const isCompleted = status === BookingStatus.COMPLETED;
     const isOperational = status === BookingStatus.ACTIVE || status === BookingStatus.ENROUTE;
     const isScheduledTrip =
       status === BookingStatus.AWAITING_PAYMENT || status === BookingStatus.PENDING || status === BookingStatus.ACCEPTED;
-    const nextTripStatus = isCancelled
-      ? TripStatus.CANCELLED
-      : isCompleted
+    const nextTripStatus = isCompleted
         ? TripStatus.COMPLETED
         : isOperational
           ? TripStatus.ACTIVE
@@ -2049,11 +2076,11 @@ adminRoutes.post(
     }
 
     const updatedBooking = await prisma.booking.update({
-      where: { id: booking.id },
+      where: { id: booking.id, cancellation: null, status: booking.status },
       data: {
         status,
         acceptedAt: status === BookingStatus.ACCEPTED && !booking.acceptedAt ? now : booking.acceptedAt,
-        cancelledAt: isCancelled ? now : null,
+        cancelledAt: null,
         completedAt: isCompleted ? now : null,
         trip: booking.assignedDriverId
           ? {
@@ -2062,7 +2089,7 @@ adminRoutes.post(
                   driverId: booking.assignedDriverId,
                   status: nextTripStatus,
                   startedAt: isOperational ? booking.trip?.startedAt ?? now : null,
-                  endedAt: isCompleted || isCancelled ? now : null,
+                  endedAt: isCompleted ? now : null,
                   navigationEnabled: isOperational,
                   liveTrackingEnabled: isOperational
                 },
@@ -2070,7 +2097,7 @@ adminRoutes.post(
                   driverId: booking.assignedDriverId,
                   status: nextTripStatus,
                   startedAt: isOperational ? booking.trip?.startedAt ?? now : isScheduledTrip ? null : booking.trip?.startedAt ?? null,
-                  endedAt: isCompleted || isCancelled ? now : null,
+                  endedAt: isCompleted ? now : null,
                   navigationEnabled: isOperational,
                   liveTrackingEnabled: isOperational
                 }

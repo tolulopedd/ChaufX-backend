@@ -1,3 +1,6 @@
+import { haversineDistanceKm } from "./offer-distance.js";
+export { haversineDistanceKm };
+import { pickupProvince, servesPickup } from "./offer-region.js";
 import { broadcastBooking } from "./booking-dispatch.js";
 import { paymentDeadlineForBooking } from "../payments/booking-payment-window.js";
 import { BookingDispatchStatus, BookingStatus, MembershipTier, PaymentStatus } from "@prisma/client";
@@ -376,18 +379,6 @@ export function windowsOverlap(startA: Date, endA: Date, startB: Date, endB: Dat
   return startA < endB && startB < endA;
 }
 
-export function haversineDistanceKm(startLat: number, startLng: number, endLat: number, endLng: number) {
-  const toRadians = (value: number) => (value * Math.PI) / 180;
-  const earthRadiusKm = 6371;
-  const deltaLat = toRadians(endLat - startLat);
-  const deltaLng = toRadians(endLng - startLng);
-  const a =
-    Math.sin(deltaLat / 2) * Math.sin(deltaLat / 2) +
-    Math.cos(toRadians(startLat)) * Math.cos(toRadians(endLat)) * Math.sin(deltaLng / 2) * Math.sin(deltaLng / 2);
-
-  return Number((earthRadiusKm * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))).toFixed(2));
-}
-
 export async function driverHasOverlap(driverId: string, scheduledStartAt: Date, expectedDurationMinutes: number) {
   const nextWindow = buildActivationWindow(scheduledStartAt, expectedDurationMinutes);
   const bookings = await prisma.booking.findMany({
@@ -488,32 +479,25 @@ function driverMatchesServiceArea(
   });
 }
 
-/**
- * Email alerts are deliberately broader than real-time routing: they can reach
- * approved drivers who are currently offline, but only when their declared
- * service area covers the booking's pickup province/city.
- */
+// A booking reminder must target drivers who can actually see the offer.
 export async function findApprovedDriverEmailRecipients(input: {
+  id: string;
   zoneCode: string;
   pickupLocation: string;
-  pickupLat: number;
-  pickupLng: number;
 }) {
-  const region = inferServiceRegion(
-    input.zoneCode,
-    input.pickupLocation,
-    undefined,
-    input.pickupLat,
-    input.pickupLng
-  );
-  if (region.isFallback) {
+  const province = pickupProvince(input);
+  if (!province) {
     return { province: null, drivers: [] as Array<{ id: string; userId: string; email: string; fullName: string }> };
   }
 
   const drivers = await prisma.driver.findMany({
     where: {
       approvedAt: { not: null },
-      user: { status: "ACTIVE" }
+      user: { status: "ACTIVE", role: "DRIVER" },
+      bookingDispatches: { some: {
+        bookingId: input.id, status: "PENDING", expiresAt: { gt: new Date() },
+        booking: { status: "PENDING", assignedDriverId: null, cancellation: null }
+      } }
     },
     select: {
       id: true,
@@ -524,9 +508,9 @@ export async function findApprovedDriverEmailRecipients(input: {
   });
 
   return {
-    province: region.province,
+    province,
     drivers: drivers
-      .filter((driver) => driverMatchesServiceArea(driver.serviceAreas, input.zoneCode, input.pickupLocation, input.pickupLat, input.pickupLng))
+      .filter((driver) => servesPickup(driver.serviceAreas, input))
       .map((driver) => ({ id: driver.id, userId: driver.userId, email: driver.user.email, fullName: driver.user.fullName }))
   };
 }
@@ -642,6 +626,7 @@ export async function createBookingRecord(input: {
   destinationLat: number;
   destinationLng: number;
   scheduledStartAt: Date;
+  overnight?: boolean;
   expectedDurationMinutes: number;
   specialNotes?: string;
   vehicleDetails?: string;
@@ -681,6 +666,7 @@ export async function createBookingRecord(input: {
         destinationLat: input.destinationLat,
         destinationLng: input.destinationLng,
         scheduledStartAt: input.scheduledStartAt,
+        overnight: input.overnight || input.expectedDurationMinutes >= 1440,
         expectedDurationMinutes: input.expectedDurationMinutes,
         specialNotes: input.specialNotes,
         vehicleDetails: input.vehicleDetails,
@@ -736,6 +722,7 @@ export async function findMatchingAwaitingPaymentBooking(input: {
   destinationLat: number;
   destinationLng: number;
   scheduledStartAt: Date;
+  overnight?: boolean;
   expectedDurationMinutes: number;
   specialNotes?: string;
   vehicleDetails?: string;
@@ -748,6 +735,8 @@ export async function findMatchingAwaitingPaymentBooking(input: {
       requestType: input.requestType,
       scheduledStartAt: input.scheduledStartAt,
       expectedDurationMinutes: input.expectedDurationMinutes,
+      cancellation: null,
+      overnight: input.overnight || input.expectedDurationMinutes >= 1440,
       status: BookingStatus.AWAITING_PAYMENT
     },
     include: {
@@ -816,27 +805,4 @@ export async function dispatchBookingToEligibleDrivers(bookingId: string) {
   const count = await broadcastBooking(bookingId);
   if (count !== null) booking.status = BookingStatus.PENDING;
   return { booking, notifiedDrivers: count ?? 0, skipped: !count };
-}
-
-export async function ensureCustomerCanCancel(bookingId: string, customerId: string) {
-  const booking = await prisma.booking.findFirst({
-    where: {
-      id: bookingId,
-      customerId
-    }
-  });
-
-  if (!booking) {
-    throw new AppError("Booking not found", 404, "BOOKING_NOT_FOUND");
-  }
-
-  if (booking.status !== BookingStatus.AWAITING_PAYMENT && booking.status !== BookingStatus.PENDING) {
-    throw new AppError(
-      "This booking can no longer be cancelled in the app. Contact support if you need assistance.",
-      409,
-      "BOOKING_CANCELLATION_LOCKED"
-    );
-  }
-
-  return booking;
 }

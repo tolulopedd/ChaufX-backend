@@ -1,4 +1,4 @@
-import type { Booking, Payment } from "@prisma/client";
+import type { Booking, Payment, Prisma } from "@prisma/client";
 import { assertPaymentWindowOpen, paymentDeadlineForBooking } from "./booking-payment-window.js";
 import { BookingPaymentMethod, BookingStatus, PaymentStatus, TripExtensionStatus } from "@prisma/client";
 import { createHmac, timingSafeEqual } from "node:crypto";
@@ -11,13 +11,12 @@ import { prisma } from "../../lib/prisma.js";
 import { sendTransactionalEmail } from "../../lib/email.js";
 import { requireAuth, requireRole } from "../../middleware/auth.js";
 import {
-  dispatchBookingToEligibleDrivers,
-  unacceptedBookingExpiresAt
+  dispatchBookingToEligibleDrivers
 } from "../bookings/booking.service.js";
 import { notifyUsers } from "../../lib/notifications.js";
 import { isPaymentAuthorizedForDispatch, isPaymentCaptured } from "./payment-status.js";
 import { safeCheckoutReturnUrl } from "./checkout-return-url.js";
-import { releaseFirstRidePromotion } from "../promotions/first-ride-promotion.service.js";
+
 
 export const paymentsRoutes = Router();
 
@@ -409,11 +408,34 @@ export async function confirmUnpaidCheckout(bookingId: string, payment: Payment 
   }
 }
 
+async function withManualPaymentLock(id: string, write: (tx: Prisma.TransactionClient) => Promise<Payment>) {
+  return prisma.$transaction(async tx => {
+    await tx.$queryRaw`SELECT id FROM "Booking" WHERE id = ${id} FOR UPDATE`;
+    await assertOpen(id, tx);
+    const b = await tx.booking.findUniqueOrThrow({ where: { id }, include: { payment: true } });
+    if (b.status === "CANCELLED" || (b.payment && (!["PENDING","FAILED"].includes(b.payment.status) ||
+        checkoutId(b.payment) || b.payment.stripePaymentIntentId))) {
+      throw new AppError("Check the current payment before changing methods.", 409, "PAYMENT_CHANGED");
+    }
+    return write(tx);
+  });
+}
+
+async function assertOpen(id: string, db: Pick<typeof prisma, "bookingCancellation"> = prisma) {
+  if (await db.bookingCancellation.findUnique({ where: { bookingId: id } })) {
+    throw new AppError("Cancellation already requested.", 409, "PAYMENT_CLOSED");
+  }
+}
+
 export async function startBookingCheckout(
   booking: Booking & { payment: Payment | null },
   input: Parameters<typeof createStripeCheckoutSession>[0]
 ) {
   assertPaymentWindowOpen(booking);
+  await assertOpen(booking.id);
+  if (booking.payment?.interacTransferConfirmedAt) {
+    throw new AppError("Transfer pending verification.", 409, "PAYMENT_IN_PROGRESS");
+  }
   const previous = checkoutId(booking.payment);
   if (previous) {
     const session = await verifiedBookingSession(booking.id, previous);
@@ -434,6 +456,7 @@ export async function startBookingCheckout(
   const payment = await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM "Booking" WHERE id = ${booking.id} FOR UPDATE`;
     const current = await tx.booking.findUniqueOrThrow({ where: { id: booking.id }, include: { payment: true } });
+    await assertOpen(booking.id, tx);
     assertPaymentWindowOpen(current);
     if (current.payment?.stripeCheckoutSessionId === session.id) return current.payment;
     if (current.payment?.updatedAt.getTime() !== booking.payment?.updatedAt.getTime() ||
@@ -441,7 +464,7 @@ export async function startBookingCheckout(
       throw new AppError("Booking payment changed. Refresh the booking.", 409, "PAYMENT_CHANGED");
     }
     const data = {
-      amount: booking.fareEstimate, currency: "CAD", status: PaymentStatus.PENDING,
+      amount: booking.fareEstimate, currency: "CAD", status: PaymentStatus.PENDING, method: BookingPaymentMethod.STRIPE,
       providerReference: session.id, stripeCheckoutSessionId: session.id, stripePaymentIntentId: null,
       authorizedAmount: null, capturedAmount: null, authorizedAt: null, capturedAt: null,
       authorizationReleasedAt: null, notes: "Stripe Checkout session created."
@@ -498,7 +521,7 @@ export async function syncPaymentRecord(bookingId: string, sessionId: string, ve
   }
 
   const activeId = checkoutId(booking.payment);
-  if (booking.payment && (booking.status === "CANCELLED" || (activeId && activeId !== sessionId))) {
+  if (booking.payment && (booking.status === "CANCELLED" || booking.payment.status === "PARTIALLY_REFUNDED" || booking.payment.status === "REFUNDED" || (activeId && activeId !== sessionId))) {
     return booking.payment;
   }
   const session = verifiedSession ?? await retrieveStripeCheckoutSession(sessionId);
@@ -537,7 +560,7 @@ export async function syncPaymentRecord(bookingId: string, sessionId: string, ve
       nextStatus === PaymentStatus.AUTHORIZED
         ? "Stripe card authorization confirmed; capture occurs when a driver accepts."
         : nextStatus === PaymentStatus.CAPTURED
-        ? "Stripe card authorization captured after driver acceptance."
+        ? "Stripe payment captured."
         : nextStatus === PaymentStatus.AUTHORIZATION_RELEASED
           ? "Stripe card authorization released."
         : nextStatus === PaymentStatus.FAILED
@@ -560,7 +583,7 @@ export async function syncPaymentRecord(bookingId: string, sessionId: string, ve
 
 async function synchronizePaymentIntent(intent: StripePaymentIntent) {
   const payment = await prisma.payment.findUnique({ where: { stripePaymentIntentId: intent.id } });
-  if (!payment) return;
+  if (!payment || payment.status === "REFUNDED" || payment.status === "PARTIALLY_REFUNDED" || payment.status === "AUTHORIZATION_RELEASED") return;
   const now = new Date();
   const status = intent.status === "requires_capture"
     ? PaymentStatus.AUTHORIZED
@@ -574,7 +597,7 @@ async function synchronizePaymentIntent(intent: StripePaymentIntent) {
   if (isPaymentCaptured(payment.status) && status !== PaymentStatus.CAPTURED) return;
   if (payment.status === PaymentStatus.FAILED && status === PaymentStatus.FAILED) return;
   await prisma.payment.update({
-    where: { id: payment.id },
+    where: { id: payment.id, updatedAt: payment.updatedAt },
     data: {
       status,
       authorizedAmount: status === PaymentStatus.AUTHORIZED ? intent.amount / 100 : payment.authorizedAmount,
@@ -618,86 +641,16 @@ export const stripeWebhookHandler = asyncHandler(async (request, response) => {
   if (["payment_intent.amount_capturable_updated", "payment_intent.succeeded", "payment_intent.canceled", "payment_intent.payment_failed"].includes(event.type)) {
     await synchronizePaymentIntent(event.data.object as StripePaymentIntent);
   }
+  if (["refund.created", "refund.updated", "refund.failed"].includes(event.type)) {
+    const refund = event.data.object as { id: string; metadata?: Record<string, string> };
+    const bookingId = refund.metadata?.cancellation;
+    // A signed event only wakes the worker. Re-read the refund before crediting it.
+    if (bookingId && refund.id) await prisma.bookingCancellation.updateMany({
+      where: { bookingId, refundId: refund.id, state: "REFUND_PENDING" }, data: { nextAttemptAt: new Date() }
+    });
+  }
   response.json({ received: true });
 });
-
-/** Releases holds after one hour of Book Now matching, or at the scheduled pickup. */
-export async function releaseExpiredAuthorizedBookings(limit: number = 25) {
-  const now = new Date();
-  const bookNowExpiry = new Date(now.getTime() - 60 * 60_000);
-  const candidates = await prisma.booking.findMany({
-    where: {
-      status: { in: [BookingStatus.AWAITING_PAYMENT, BookingStatus.PENDING] },
-      assignedDriverId: null,
-      payment: { is: { status: PaymentStatus.AUTHORIZED } },
-      OR: [
-        {
-          requestType: "NOW",
-          payment: {
-            is: {
-              status: PaymentStatus.AUTHORIZED,
-              OR: [{ authorizedAt: { lte: bookNowExpiry } }, { authorizedAt: null, createdAt: { lte: bookNowExpiry } }]
-            }
-          }
-        },
-        { requestType: "LATER", scheduledStartAt: { lte: now } }
-      ]
-    },
-    include: { payment: true, customer: { select: { userId: true } } },
-    take: limit,
-    orderBy: { scheduledStartAt: "asc" }
-  });
-
-  for (const candidate of candidates) {
-    if (unacceptedBookingExpiresAt({
-      requestType: candidate.requestType,
-      scheduledStartAt: candidate.scheduledStartAt,
-      authorizedAt: candidate.payment?.authorizedAt ?? null,
-      createdAt: candidate.createdAt
-    }) > now) continue;
-    if (!candidate.payment?.stripePaymentIntentId) {
-      continue;
-    }
-
-    // Do not hold a database transaction open while waiting for Stripe.
-    const intent = await cancelStripePaymentIntent(
-      candidate.payment.stripePaymentIntentId,
-      `chaufx-expire-release-${candidate.payment.id}`
-    );
-    if (intent.status === "succeeded") {
-      continue;
-    }
-
-    let released = false;
-    await prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT id FROM "Booking" WHERE id = ${candidate.id} FOR UPDATE`;
-      const booking = await tx.booking.findUniqueOrThrow({ where: { id: candidate.id }, include: { payment: true } });
-      if (booking.assignedDriverId || booking.status === BookingStatus.CANCELLED || booking.payment?.status !== PaymentStatus.AUTHORIZED) return;
-      const now = new Date();
-      await tx.payment.update({
-        where: { id: booking.payment.id },
-        data: { status: PaymentStatus.AUTHORIZATION_RELEASED, authorizationReleasedAt: now, notes: "Card authorization released because the matching window ended without a driver." }
-      });
-      await tx.booking.update({ where: { id: booking.id }, data: { status: BookingStatus.CANCELLED, cancelledAt: now } });
-      await releaseFirstRidePromotion(tx, booking.id);
-      await tx.bookingDispatch.updateMany({
-        where: { bookingId: booking.id, status: "PENDING" },
-        data: { status: "EXPIRED", respondedAt: now }
-      });
-      released = true;
-    });
-    if (!released) continue;
-    await notifyUsers([{
-      userId: candidate.customer.userId,
-      type: "BOOKING_SUBMITTED",
-      title: "Booking expired",
-      body: "No driver accepted your booking. Your card authorization has been released.",
-      channel: "PUSH",
-      meta: { bookingId: candidate.id }
-    }]);
-  }
-  return candidates.length;
-}
 
 export const paymentCheckoutCompleteHandler = asyncHandler(async (request, response) => {
   const schema = z.object({
@@ -953,13 +906,13 @@ paymentsRoutes.post(
       currency: "CAD",
       customerEmail: booking.customer.user.email,
       description:
-        `${booking.pickupLocation} to ${booking.destinationLocation}. Card authorization only; charged after driver acceptance.` +
+        `${booking.pickupLocation} to ${booking.destinationLocation}. ${booking.requestType === "NOW" ? "Card authorization only. Charged after driver acceptance." : "Scheduled trip charged now. Full refund if no driver accepts."}` +
         (booking.promotionDiscountAmount > 0
           ? ` First Ride Discount Applied: -$${Number(booking.promotionDiscountAmount).toFixed(2)} CAD.`
           : ""),
       successReturnUrl: input.successReturnUrl,
       cancelReturnUrl: input.cancelReturnUrl,
-      manualCapture: true,
+      manualCapture: booking.requestType === "NOW",
       publicApiBaseUrl: getPublicApiBaseUrl(request)
     });
 
@@ -1014,12 +967,13 @@ paymentsRoutes.post(
       ? booking.payment!.interacInstructionsExpiresAt!
       : new Date(now.getTime() + bookingInteracInstructionsTtlMs);
     const expiresAt = booking.status === "AWAITING_PAYMENT" && deadline < instructionExpiry ? deadline : instructionExpiry;
-    const payment = await prisma.payment.upsert({
+    const payment = await withManualPaymentLock(bookingId, tx => tx.payment.upsert({
       where: { bookingId: booking.id },
       create: {
         bookingId: booking.id,
         amount: booking.fareEstimate,
         currency: "CAD",
+        method: BookingPaymentMethod.INTERAC,
         status: PaymentStatus.PENDING,
         providerReference: reference,
         interacInstructionsExpiresAt: expiresAt,
@@ -1029,13 +983,14 @@ paymentsRoutes.post(
       update: {
         amount: booking.fareEstimate,
         currency: "CAD",
+        method: BookingPaymentMethod.INTERAC,
         status: PaymentStatus.PENDING,
         providerReference: reference,
         interacInstructionsExpiresAt: expiresAt,
         interacTransferConfirmedAt: hasActiveInstructions ? booking.payment!.interacTransferConfirmedAt : null,
         notes: "Interac e-transfer payment requested."
       }
-    });
+    }));
 
     response.status(201).json({
       payment,
@@ -1071,7 +1026,7 @@ paymentsRoutes.post(
     }
 
     const updated = await prisma.payment.update({
-      where: { id: payment.id },
+      where: { id: payment.id, status: "PENDING", booking: { cancellation: null }, updatedAt: payment.updatedAt },
       data: {
         interacTransferConfirmedAt: payment.interacTransferConfirmedAt ?? new Date(),
         notes: "Customer confirmed the Interac e-transfer. Awaiting admin payment confirmation."
@@ -1130,7 +1085,7 @@ paymentsRoutes.post(
     });
     const input = schema.parse(request.body);
 
-    const payment = await prisma.payment.upsert({
+    const payment = await withManualPaymentLock(bookingId, tx => tx.payment.upsert({
       where: {
         bookingId
       },
@@ -1151,7 +1106,7 @@ paymentsRoutes.post(
         notes: input.notes,
         recordedAt: new Date()
       }
-    });
+    }));
 
     await dispatchBookingToEligibleDrivers(bookingId);
 

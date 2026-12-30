@@ -5,7 +5,7 @@ import { createApp } from "./app.js";
 import { env } from "./config/env.js";
 import { prisma } from "./lib/prisma.js";
 import { expireTimedOutDispatches } from "./modules/bookings/booking.service.js";
-import { releaseExpiredAuthorizedBookings } from "./modules/payments/payments.routes.js";
+import { resolveOutstandingBookings } from "./modules/payments/booking-cancellation.js";
 import { completeExpiredPaidTrips, sendTripExtensionReminders } from "./modules/trips/trip-lifecycle.service.js";
 import { retryPendingPushNotifications } from "./lib/notifications.js";
 import { cancelExpiredUnpaidAssistedBookings } from "./modules/admin/admin.routes.js";
@@ -32,7 +32,7 @@ async function retryOutstandingPaidBookings() {
   dispatchRetryInFlight = true;
   try {
     await expireTimedOutDispatches();
-    await releaseExpiredAuthorizedBookings();
+    await resolveOutstandingBookings();
   } catch (error) {
     // A retry failure must not take the API offline; the next interval will retry it.
     console.error("Unable to retry outstanding paid bookings", error);
