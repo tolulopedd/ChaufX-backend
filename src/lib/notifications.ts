@@ -101,11 +101,11 @@ async function deliverPushNotification(notificationId: string) {
   const tickets = await sendExpoPush(
     devices.map((device) => ({
       to: device.expoPushToken,
-      sound: "default",
+      sound: bookingRequest ? "chaufx_request.wav" : "default",
       title: notification.title,
       body: notification.body,
       priority: "high",
-      channelId: bookingRequest ? "booking-requests" : "default",
+      channelId: bookingRequest ? "booking-requests-v2" : "default",
       categoryId: bookingRequest ? "BOOKING_REQUEST" : undefined,
       ttl: ttl === undefined ? undefined : Math.min(ttl, 28 * 86400),
       data: {

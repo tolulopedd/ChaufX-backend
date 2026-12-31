@@ -113,6 +113,9 @@ export const bookingsRoutes = Router();
 
 bookingsRoutes.use(requireAuth);
 
+// Phone numbers are requested separately, after checking the live assignment.
+const driverSummary = { select: { id: true, user: { select: { fullName: true } } } } as const;
+
 function formatCustomerDisplayName(fullName: string) {
   const [firstName = "Customer", ...remainingNames] = fullName.trim().split(/\s+/);
   const lastInitial = remainingNames.at(-1)?.[0];
@@ -536,22 +539,14 @@ bookingsRoutes.get(
           customerId: customer.id
         },
         include: {
-          assignedDriver: {
-            include: {
-              user: true
-            }
-          },
+          assignedDriver: driverSummary,
           cancellation: { select: { state: true, refundCents: true, currency: true, feeCents: true } },
           payment: true,
           rating: true,
           trip: true,
           dispatches: {
             include: {
-              driver: {
-                include: {
-                  user: true
-                }
-              }
+              driver: driverSummary
             },
             orderBy: [
               {
@@ -630,6 +625,15 @@ bookingsRoutes.get(
       });
       if (!offer || (offer.assignedDriverId !== driver.id && !servesPickup(driver.serviceAreas, offer))) throw new AppError("Trip unavailable", 404, "BOOKING_UNAVAILABLE");
       response.json(toDriverBookingResponse(offer));
+      return;
+    }
+    if (request.auth!.role === "customer") {
+      const booking = await prisma.booking.findFirst({
+        where: { id: bookingId, customer: { userId: request.auth!.userId } },
+        include: { assignedDriver: driverSummary, trip: true, payment: true, rating: true }
+      });
+      if (!booking) throw new AppError("Booking not found", 404, "BOOKING_NOT_FOUND");
+      response.json(booking);
       return;
     }
     const booking = await prisma.booking.findUniqueOrThrow({

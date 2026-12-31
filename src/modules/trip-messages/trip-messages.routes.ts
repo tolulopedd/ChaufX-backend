@@ -1,4 +1,5 @@
 import { BookingStatus, NotificationChannel, NotificationType } from "@prisma/client";
+import { tripCallNumber } from "./trip-call.js";
 import { Router } from "express";
 import { z } from "zod";
 import { AppError } from "../../common/AppError.js";
@@ -10,6 +11,16 @@ import { requireAuth } from "../../middleware/auth.js";
 export const tripMessagesRoutes = Router();
 
 tripMessagesRoutes.use(requireAuth);
+
+tripMessagesRoutes.post(
+  "/bookings/:bookingId/call",
+  asyncHandler(async (request, response) => {
+    response.set("Cache-Control", "private, no-store");
+    const { assignedDriverId } = z.object({ assignedDriverId: z.string().min(1).max(128) }).parse(request.body);
+    const phone = await tripCallNumber(paramValue(request.params.bookingId), assignedDriverId, request.auth!);
+    response.json({ phone });
+  })
+);
 
 const createTripMessageSchema = z.object({
   body: z.string().trim().min(1).max(500)
