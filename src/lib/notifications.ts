@@ -41,6 +41,31 @@ async function sendExpoPush(messages: Array<Record<string, unknown>>) {
   return Array.isArray(payload.data) ? payload.data : [];
 }
 
+const reminderInterval = 5_000;
+const reminderWindow = 60_000;
+
+function bookingPushOptions(dispatchId: string) {
+  return {
+    sound: "chaufx_request.wav",
+    channelId: "booking-requests-v2",
+    categoryId: "BOOKING_REQUEST",
+    collapseId: dispatchId,
+    tag: dispatchId
+  };
+}
+
+function liveOffer(now: Date) {
+  return {
+    status: "PENDING", expiresAt: { gt: now },
+    driver: { approvedAt: { not: null }, user: { status: "ACTIVE", role: "DRIVER" } },
+    booking: {
+      assignedDriverId: null, status: "PENDING", cancellation: null,
+      payment: { is: { status: { in: ["AUTHORIZED", "CAPTURED", "RECORDED"] } } },
+      OR: [{ requestType: "NOW" }, { requestType: "LATER", scheduledStartAt: { gt: now } }]
+    }
+  } satisfies Prisma.BookingDispatchWhereInput;
+}
+
 async function deliverPushNotification(notificationId: string) {
   const notification = await prisma.notification.findUnique({
     where: { id: notificationId }
@@ -61,15 +86,12 @@ async function deliverPushNotification(notificationId: string) {
   const ttl = expiresAt && Number.isFinite(expiresAt) ? Math.max(0, Math.floor((expiresAt - Date.now()) / 1000)) : undefined;
   const bookingRequest = notification.type === "BOOKING_SUBMITTED" && Boolean((dataPayload as Record<string, unknown>).dispatchId);
   if (bookingRequest) {
+    const filter = liveOffer(new Date());
     const live = await prisma.bookingDispatch.findFirst({
       where: {
-        id: String(dataPayload.dispatchId), status: "PENDING", expiresAt: { gt: new Date() },
-        driver: { userId: notification.userId, approvedAt: { not: null }, user: { status: "ACTIVE", role: "DRIVER" } },
-        booking: {
-          id: String(dataPayload.bookingId), assignedDriverId: null, status: "PENDING", cancellation: null,
-          payment: { is: { status: { in: ["AUTHORIZED", "CAPTURED", "RECORDED"] } } },
-          OR: [{ requestType: "NOW" }, { requestType: "LATER", scheduledStartAt: { gt: new Date() } }]
-        }
+        ...filter, id: String(dataPayload.dispatchId),
+        driver: { ...filter.driver, userId: notification.userId },
+        booking: { ...filter.booking, id: String(dataPayload.bookingId) }
       },
       select: {
         driver: { select: { serviceAreas: true } },
@@ -98,15 +120,24 @@ async function deliverPushNotification(notificationId: string) {
     return;
   }
 
+  const started = Date.now();
+  if (bookingRequest) {
+    // Lease the initial send across API replicas. A crashed worker can retry.
+    const claim = await prisma.notification.updateMany({
+      where: { id: notification.id, status: "PENDING",
+        OR: [{ nextBookingReminderAt: null }, { nextBookingReminderAt: { lte: new Date(started) } }] },
+      data: { nextBookingReminderAt: new Date(started + 15_000) }
+    });
+    if (!claim.count) return;
+  }
+
   const tickets = await sendExpoPush(
     devices.map((device) => ({
       to: device.expoPushToken,
-      sound: bookingRequest ? "chaufx_request.wav" : "default",
+      ...(bookingRequest ? bookingPushOptions(String(dataPayload.dispatchId)) : { sound: "default", channelId: "default" }),
       title: notification.title,
       body: notification.body,
       priority: "high",
-      channelId: bookingRequest ? "booking-requests-v2" : "default",
-      categoryId: bookingRequest ? "BOOKING_REQUEST" : undefined,
       ttl: ttl === undefined ? undefined : Math.min(ttl, 28 * 86400),
       data: {
         notificationId: notification.id,
@@ -144,11 +175,19 @@ async function deliverPushNotification(notificationId: string) {
     throw new Error(`Push notification ${notification.id} was not accepted by any registered device`);
   }
 
+  if (bookingRequest) {
+    // Never rearm a notification minimized during the network request.
+    await prisma.notification.updateMany({
+      where: { id: notification.id, status: "PENDING" },
+      data: {
+        status: "SENT", nextBookingReminderAt: new Date(started + reminderInterval),
+        bookingReminderUntil: new Date(started + reminderWindow)
+      }
+    });
+    return;
+  }
   await prisma.notification.update({
-    where: { id: notification.id },
-    data: {
-      status: NotificationStatus.SENT
-    }
+    where: { id: notification.id }, data: { status: NotificationStatus.SENT }
   });
 }
 
@@ -235,4 +274,81 @@ export async function retryPendingPushNotifications(limit = 50) {
       console.error("notification_retry_failure", JSON.stringify({ notificationId: notification.id, message: error instanceof Error ? error.message : "Unknown error" }));
     });
   }
+}
+
+// Reuse the original notification. Claim before contacting Expo so concurrent
+// workers and restarts skip missed intervals rather than replaying a backlog.
+export async function sendBookingReminders() {
+  const now = new Date();
+  const due = await prisma.notification.findMany({
+    where: { nextBookingReminderAt: { lte: now }, status: "SENT" },
+    orderBy: { nextBookingReminderAt: "asc" }, take: 100, select: { id: true }
+  });
+  if (!due.length) return;
+  const claimed = await prisma.notification.updateManyAndReturn({
+    where: {
+      id: { in: due.map(n => n.id) }, nextBookingReminderAt: { lte: now },
+      type: "BOOKING_SUBMITTED", channel: "PUSH", status: "SENT"
+    },
+    data: { nextBookingReminderAt: new Date(+now + reminderInterval) },
+    select: { id: true, userId: true, bookingReminderUntil: true, title: true, body: true, meta: true }
+  });
+  if (!claimed.length) return;
+
+  const alerts = claimed.flatMap(n => {
+    const meta = n.meta as Prisma.JsonObject | null;
+    if (!n.bookingReminderUntil || n.bookingReminderUntil <= now ||
+        typeof meta?.dispatchId !== "string" || typeof meta.bookingId !== "string") return [];
+    return [{ ...n, dispatchId: meta.dispatchId, bookingId: meta.bookingId, until: +n.bookingReminderUntil }];
+  });
+  const offers = alerts.length ? await prisma.bookingDispatch.findMany({
+    where: { ...liveOffer(new Date()), id: { in: alerts.map(n => n.dispatchId) } },
+    select: {
+      id: true, bookingId: true, expiresAt: true,
+      booking: { select: { pickupLocation: true, zoneCode: true, requestType: true, scheduledStartAt: true } },
+      driver: { select: { userId: true, serviceAreas: true, user: { select: {
+        pushDevices: { where: { disabledAt: null, appVariant: "driver" }, select: { expoPushToken: true } }
+      } } } }
+    }
+  }) : [];
+  const byId = new Map(offers.map(o => [o.id, o]));
+  const retire = new Set(claimed.map(n => n.id));
+  const messages = alerts.flatMap(n => {
+    const offer = byId.get(n.dispatchId);
+    if (!offer?.expiresAt || offer.bookingId !== n.bookingId || offer.driver.userId !== n.userId ||
+        !servesPickup(offer.driver.serviceAreas, offer.booking)) return [];
+    const until = Math.min(n.until, +offer.expiresAt,
+      offer.booking.requestType === "LATER" ? +offer.booking.scheduledStartAt : Infinity);
+    const devices = offer.driver.user.pushDevices;
+    if (!devices.length || until <= Date.now()) return [];
+    if (until > +now + reminderInterval) retire.delete(n.id);
+    return devices.map(device => ({
+      until,
+      push: {
+        to: device.expoPushToken, ...bookingPushOptions(n.dispatchId), priority: "high",
+        title: n.title, body: n.body,
+        data: { notificationId: n.id, type: "BOOKING_SUBMITTED", bookingId: n.bookingId,
+          dispatchId: n.dispatchId, requestType: offer.booking.requestType,
+          expiresAt: offer.expiresAt!.toISOString(), bookingReminder: true }
+      }
+    }));
+  });
+
+  // Give each reminder only its own delivery slot, never the entire trip lifetime.
+  for (let i = 0; i < messages.length; i += 100) {
+    const sentAt = Date.now();
+    const batch = messages.slice(i, i + 100).flatMap(({ until, push }) => {
+      const ttl = Math.floor((Math.min(until, +now + reminderInterval) - sentAt) / 1000);
+      return ttl > 0 ? [{ ...push, ttl }] : [];
+    });
+    if (!batch.length) continue;
+    const tickets = await sendExpoPush(batch);
+    const invalid = batch.filter((_, index) => tickets[index]?.details?.error === "DeviceNotRegistered");
+    if (invalid.length) await prisma.pushDevice.updateMany({
+      where: { expoPushToken: { in: invalid.map(m => m.to) } }, data: { disabledAt: new Date() }
+    });
+  }
+  if (retire.size) await prisma.notification.updateMany({
+    where: { id: { in: [...retire] } }, data: { nextBookingReminderAt: null }
+  });
 }

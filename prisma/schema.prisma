@@ -819,6 +819,10 @@ model CustomerOverageCharge {
 }
 
 model Notification {
+  nextBookingReminderAt DateTime?
+  bookingReminderUntil  DateTime?
+  @@index([nextBookingReminderAt])
+
   id        String              @id @default(uuid())
   userId    String
   type      NotificationType

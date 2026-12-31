@@ -2,7 +2,7 @@ import { Router } from "express";
 import { z } from "zod";
 import { asyncHandler } from "../../lib/http.js";
 import { prisma } from "../../lib/prisma.js";
-import { requireAuth } from "../../middleware/auth.js";
+import { requireAuth, requireRole } from "../../middleware/auth.js";
 import { paramValue } from "../../lib/http.js";
 import { AppError } from "../../common/AppError.js";
 
@@ -86,6 +86,22 @@ notificationsRoutes.delete(
 );
 
 notificationsRoutes.post(
+  "/notifications/booking-offers/:bookingId/:dispatchId/mute",
+  requireRole(["driver"]),
+  asyncHandler(async (request, response) => {
+    const { bookingId, dispatchId } = request.params;
+    await prisma.notification.updateMany({
+      where: {
+        userId: request.auth!.userId, type: "BOOKING_SUBMITTED", channel: "PUSH",
+        dedupeKey: `booking-offer:${bookingId}:${dispatchId}`
+      },
+      data: { status: "READ", readAt: new Date(), nextBookingReminderAt: null }
+    });
+    response.status(204).end();
+  })
+);
+
+notificationsRoutes.post(
   "/notifications/:notificationId/read",
   asyncHandler(async (request, response) => {
     const notificationId = paramValue(request.params.notificationId);
@@ -96,6 +112,7 @@ notificationsRoutes.post(
       },
       data: {
         status: "READ",
+        nextBookingReminderAt: null,
         readAt: new Date()
       }
     });

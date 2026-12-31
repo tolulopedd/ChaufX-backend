@@ -3,7 +3,7 @@ import request from "supertest";
 import { createApp } from "../src/app.js";
 import { prisma } from "../src/lib/prisma.js";
 import { signAccessToken } from "../src/lib/auth.js";
-import { retryPendingPushNotifications } from "../src/lib/notifications.js";
+import { retryPendingPushNotifications, sendBookingReminders } from "../src/lib/notifications.js";
 import { broadcastBooking, reconcileBookingOffers } from "../src/modules/bookings/booking-dispatch.js";
 import { dispatchBookingToEligibleDrivers, expireTimedOutDispatches, findApprovedDriverEmailRecipients } from "../src/modules/bookings/booking.service.js";
 
@@ -146,9 +146,45 @@ describe.skipIf(!isolated)("persistent booking offers", () => {
       expect(JSON.stringify(detail.body)).not.toContain("Test Street");
       await list(58).expect(401);
       await list(59).expect(401);
+      // Freeze only Date; Prisma and HTTP keep using real I/O.
+      const origin = Date.now();
+      const mutePath = `/api/notifications/booking-offers/${booking.id}/${alert.data.dispatchId}/mute`;
+      await request(app).post(mutePath).set("Authorization", auth(2)).expect(204);
+      try {
+        vi.setSystemTime(origin + 500);
+        await sendBookingReminders();
+        expect(pushes).toHaveLength(58);
+        vi.setSystemTime(origin + 5100);
+        await Promise.all([sendBookingReminders(), sendBookingReminders()]);
+        expect(pushes).toHaveLength(116);
+        const reminders = pushes.splice(58);
+        expect(new Set(reminders.map(msg => msg.to)).size).toBe(58);
+        expect(reminders.every(msg => msg.data.bookingReminder && msg.ttl <= 5 && msg.ttl > 0 &&
+          msg.sound === "chaufx_request.wav" && msg.tag === msg.data.dispatchId)).toBe(true);
+        await request(app).post(mutePath).set("Authorization", auth(3)).expect(204);
+        const rounds = requestType === "LATER" ? 11 : 2;
+        for (let i = 2; i <= rounds; i++) {
+          vi.setSystemTime(origin + 5100 * i);
+          await sendBookingReminders();
+          const batch = pushes.splice(58);
+          expect(batch).toHaveLength(57);
+          expect(batch.some(m => m.to === "test-device-3")).toBe(false);
+        }
+        if (requestType === "LATER") {
+          vi.setSystemTime(origin + 62000);
+          await sendBookingReminders();
+          expect(pushes).toHaveLength(58);
+        }
+      } finally { vi.useRealTimers(); }
+
       const results = await Promise.all([0, 1].map(i =>
         request(app).post(`/api/bookings/${booking.id}/accept`).set("Authorization", auth(i))));
       expect(results.map(r => r.status).sort()).toEqual([200, 409]);
+      try {
+        vi.setSystemTime(origin + 16000);
+        await sendBookingReminders();
+        expect(pushes).toHaveLength(58);
+      } finally { vi.useRealTimers(); }
       expect(await prisma.bookingDispatch.count({ where: { bookingId: booking.id, status: "ACCEPTED" } })).toBe(1);
       expect(await prisma.bookingDispatch.count({ where: { bookingId: booking.id, status: "PENDING" } })).toBe(0);
       expect((await list(2)).body).toEqual([]);

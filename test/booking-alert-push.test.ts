@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { notifyUser } from "../src/lib/notifications.js";
 
 const db = vi.hoisted(() => ({
-  notification: { create: vi.fn(), findUnique: vi.fn(), update: vi.fn() },
+  notification: { create: vi.fn(), findUnique: vi.fn(), update: vi.fn(), updateMany: vi.fn().mockResolvedValue({ count: 1 }) },
   bookingDispatch: { findFirst: vi.fn() },
   pushDevice: { findMany: vi.fn() }
 }));

@@ -7,7 +7,7 @@ import { prisma } from "./lib/prisma.js";
 import { expireTimedOutDispatches } from "./modules/bookings/booking.service.js";
 import { resolveOutstandingBookings } from "./modules/payments/booking-cancellation.js";
 import { completeExpiredPaidTrips, sendTripExtensionReminders } from "./modules/trips/trip-lifecycle.service.js";
-import { retryPendingPushNotifications } from "./lib/notifications.js";
+import { retryPendingPushNotifications, sendBookingReminders } from "./lib/notifications.js";
 import { cancelExpiredUnpaidAssistedBookings } from "./modules/admin/admin.routes.js";
 
 const app = createApp();
@@ -86,6 +86,21 @@ const paidBookingDispatchTimer = setInterval(() => {
 }, paidBookingDispatchIntervalMs);
 paidBookingDispatchTimer.unref();
 
+// The normal matching sweep runs too slowly for five-second reminders.
+let reminding = false;
+const reminderTimer = setInterval(async () => {
+  if (reminding) return;
+  reminding = true;
+  try {
+    await sendBookingReminders();
+  } catch (error) {
+    console.error("Booking reminder delivery failed", error);
+  } finally {
+    reminding = false;
+  }
+}, 500);
+reminderTimer.unref();
+
 const tripLifecycleTimer = setInterval(() => {
   void processTripLifecycle();
 }, tripLifecycleIntervalMs);
@@ -118,6 +133,7 @@ boot().catch((error) => {
 process.on("SIGINT", async () => {
   clearInterval(paidBookingDispatchTimer);
   clearInterval(tripLifecycleTimer);
+  clearInterval(reminderTimer);
   await prisma.$disconnect();
   process.exit(0);
 });
@@ -125,6 +141,7 @@ process.on("SIGINT", async () => {
 process.on("SIGTERM", async () => {
   clearInterval(paidBookingDispatchTimer);
   clearInterval(tripLifecycleTimer);
+  clearInterval(reminderTimer);
   await prisma.$disconnect();
   process.exit(0);
 });
